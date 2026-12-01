@@ -24,6 +24,7 @@ import {
   encodeAbiParameters,
   encodeFunctionData,
   formatEther,
+  getAddress,
   hexToBytes,
   http,
   parseEventLogs,
@@ -599,7 +600,15 @@ export async function pollLink(id: string, device: NewDevice, secret: string): P
 export async function checkLink(device: NewDevice, secret: string, offers: LinkOffer[], typedConfirm: string): Promise<LinkOffer> {
   const key = pub(device.tree);
   const typed = normalizeCode(typedConfirm);
-  const matching = offers.slice(0, MAX_OFFERS).filter((o) => {
+  const h = (v: unknown, n: number) => typeof v === 'string' && new RegExp(`^0x[0-9a-fA-F]{${n * 2}}$`).test(v);
+  // Copies that differ only in letter case are the same approval, not a second one.
+  const seen = new Set<string>();
+  const unique = offers.slice(0, MAX_OFFERS).filter((o) => {
+    if (!o?.recovery || !h(o.address, 20) || !h(o.nonce, 8) || !h(o.recovery.root, 32) || !h(o.recovery.pkSeed, 32)) return false;
+    const id = [o.address, o.slot, o.nonce, o.recovery.root, o.recovery.pkSeed, o.recovery.height].join(':').toLowerCase();
+    return !seen.has(id) && !!seen.add(id);
+  });
+  const matching = unique.filter((o) => {
     try {
       return confirmCode(secret, o.nonce, o.address, o.slot, key, o.recovery) === typed;
     } catch {
@@ -610,7 +619,7 @@ export async function checkLink(device: NewDevice, secret: string, offers: LinkO
     throw new Error('That code does not match. Check it on your other device. If it keeps failing, remove the device you just approved there and start again.');
   }
   if (matching.length > 1) throw new Error('More than one approval matched. Someone may have seen your code: start again with a new one.');
-  const offer = matching[0];
+  const offer = { ...matching[0], address: getAddress(matching[0].address) };
   if (offer.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(offer.recovery.root, offer.recovery.pkSeed, RECOVERY_HEIGHT), offer.address)) {
     throw new Error('Link data is inconsistent. Start again.');
   }

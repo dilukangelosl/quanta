@@ -11,9 +11,16 @@ type View = 'welcome' | 'create' | 'restore' | 'unlock' | 'home';
 export default function App() {
   const [view, setView] = useState<View>(W.hasWallet() ? 'unlock' : 'welcome');
   const [session, setSession] = useState<W.Session | null>(null);
+  const [syncError, setSyncError] = useState('');
 
   const enter = useCallback(async (s: W.Session) => {
-    setSession(await W.sync(s).catch(() => s));
+    try {
+      s = await W.sync(s);
+      setSyncError('');
+    } catch (e) {
+      setSyncError((e as Error).message);
+    }
+    setSession(s);
     setView('home');
   }, []);
 
@@ -49,7 +56,9 @@ export default function App() {
         {view === 'create' && <Create onDone={enter} onBack={() => setView('welcome')} />}
         {view === 'restore' && <Restore onDone={enter} onBack={() => setView(W.hasWallet() ? 'unlock' : 'welcome')} />}
         {view === 'unlock' && <Unlock onDone={enter} onRestore={() => setView('restore')} />}
-        {view === 'home' && session && <Home session={session} setSession={setSession} />}
+        {view === 'home' && session && (
+          <Home session={session} setSession={setSession} syncError={syncError} onRetry={() => enter(session)} />
+        )}
       </main>
       <footer className="foot">
         Unaudited software on ApeChain mainnet. Keep only small amounts here.{' '}
@@ -240,7 +249,6 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
     setBusy(true);
     setError('');
     try {
-      if (replacing) W.wipe();
       onDone(await W.createWallet(phrase, pw, true));
     } catch (e) {
       setError((e as Error).message);
@@ -324,13 +332,24 @@ const fmt = (wei: bigint) => {
   return Number(i).toLocaleString() + (frac ? '.' + frac : '');
 };
 
-function Home({ session, setSession }: { session: W.Session; setSession: (s: W.Session) => void }) {
+function Home({
+  session,
+  setSession,
+  syncError,
+  onRetry,
+}: {
+  session: W.Session;
+  setSession: (s: W.Session) => void;
+  syncError: string;
+  onRetry: () => void;
+}) {
   const [bal, setBal] = useState<bigint | null>(null);
   const [deployed, setDeployed] = useState<boolean | null>(null);
   const [acts, setActs] = useState(W.activity());
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState<'' | 'send' | 'rotate'>('');
-  const left = W.remaining(session);
+  const [left, setLeft] = useState<number | null>(null);
+  const sendable = left !== null && left > W.RESERVE;
 
   const refresh = useCallback(async () => {
     const [b, code] = await Promise.all([
@@ -339,8 +358,10 @@ function Home({ session, setSession }: { session: W.Session; setSession: (s: W.S
     ]).catch(() => [null, null] as const);
     if (b !== null) setBal(b);
     if (code !== null) setDeployed(!!code && code !== '0x');
+    await W.reconcile(session.address).catch(() => {});
     setActs(W.activity());
-  }, [session.address]);
+    setLeft(await W.remaining(session));
+  }, [session]);
 
   useEffect(() => {
     refresh();
@@ -369,6 +390,14 @@ function Home({ session, setSession }: { session: W.Session; setSession: (s: W.S
 
   return (
     <div className="home">
+      {syncError && (
+        <div className="note">
+          <strong>Could not verify your account.</strong> {syncError} Sending is paused until this clears.{' '}
+          <button className="link" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      )}
       <Card>
         <p className="muted small">Balance</p>
         <p className="balance">
@@ -389,21 +418,26 @@ function Home({ session, setSession }: { session: W.Session; setSession: (s: W.S
       <SendCard
         session={session}
         balance={bal}
-        disabled={busy !== '' || left === 0}
+        disabled={busy !== '' || !sendable || !!syncError}
         onBusy={(b) => setBusy(b ? 'send' : '')}
         onDone={refresh}
       />
 
-      <Card title="Key health" aside={<span className={`pill ${left < W.ROTATE_BELOW ? 'bad' : 'ok'}`}>{left} left</span>}>
+      <Card
+        title="Key health"
+        aside={left !== null && <span className={`pill ${left < W.ROTATE_BELOW ? 'bad' : 'ok'}`}>{left} left</span>}
+      >
         <div className="meter">
-          <div style={{ width: `${(left / (1 << W.HEIGHT)) * 100}%` }} />
+          <div style={{ width: `${((left ?? 0) / (1 << W.HEIGHT)) * 100}%` }} />
         </div>
         <p className="muted small">
-          Each transaction uses one single use key. Key set #{session.epoch + 1} has {left} of {1 << W.HEIGHT}{' '}
-          remaining.
-          {left < W.ROTATE_BELOW ? ' Rotate now, before it runs out.' : ' Rotate any time, and always after a restore.'}
+          Each transaction uses one single use key. Key set #{session.epoch + 1} has {left ?? '…'} of {1 << W.HEIGHT}{' '}
+          remaining. The last {W.RESERVE} are kept for rotation.
+          {left !== null && left < W.ROTATE_BELOW
+            ? ' Rotate now, before it runs out.'
+            : ' Rotate any time, and always after a restore.'}
         </p>
-        <button className="secondary" disabled={busy !== '' || !deployed || left === 0} onClick={doRotate}>
+        <button className="secondary" disabled={busy !== '' || !deployed || !left || !!syncError} onClick={doRotate}>
           {busy === 'rotate' ? 'Rotating' : 'Rotate key'}
         </button>
       </Card>
@@ -427,7 +461,9 @@ function Home({ session, setSession }: { session: W.Session; setSession: (s: W.S
                     {a.status === 'success' ? 'Confirmed' : 'Failed'}
                   </a>
                 ) : (
-                  <span className="pill">Pending</span>
+                  <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>
+                    {a.status === 'failed' ? 'Replaced' : 'Pending'}
+                  </span>
                 )}
               </li>
             ))}
@@ -447,7 +483,8 @@ function SendCard(props: {
 }) {
   const [to, setTo] = useState('');
   const [amount, setAmount] = useState('');
-  const [review, setReview] = useState(false);
+  const [review, setReview] = useState<W.Prepared | null>(null);
+  const [quoting, setQuoting] = useState(false);
   const [status, setStatus] = useState<{ kind: 'error' | 'ok'; text: string; tx?: string } | null>(null);
   const [sending, setSending] = useState(false);
 
@@ -471,16 +508,30 @@ function SendCard(props: {
             : '';
   const ready = !err && isAddress(to) && value !== null && value > 0n;
 
+  // Build the exact operation up front so the review shows its real fee ceiling
+  // and confirming signs precisely what was reviewed.
+  async function startReview() {
+    setQuoting(true);
+    setStatus(null);
+    try {
+      setReview(await W.prepareSend(props.session, to as Address, value!));
+    } catch (e) {
+      setStatus({ kind: 'error', text: (e as Error).message.slice(0, 240) });
+    } finally {
+      setQuoting(false);
+    }
+  }
+
   async function confirmSend() {
     setSending(true);
     props.onBusy(true);
     setStatus(null);
     try {
-      const tx = await W.send(props.session, to as Address, value!);
+      const tx = await W.send(review!, to as Address, value!);
       setStatus({ kind: 'ok', text: 'Sent', tx });
       setTo('');
       setAmount('');
-      setReview(false);
+      setReview(null);
     } catch (e) {
       setStatus({ kind: 'error', text: (e as Error).message.slice(0, 240) });
     } finally {
@@ -493,7 +544,7 @@ function SendCard(props: {
   return (
     <Card title="Send APE">
       {!review ? (
-        <form onSubmit={(e) => (e.preventDefault(), ready && setReview(true))}>
+        <form onSubmit={(e) => (e.preventDefault(), ready && startReview())}>
           <label>
             Recipient
             <input placeholder="0x…" spellCheck={false} autoComplete="off" value={to} onChange={(e) => setTo(e.target.value.trim())} />
@@ -503,8 +554,8 @@ function SendCard(props: {
             <input inputMode="decimal" placeholder="0.0" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
           </label>
           {err && <p className="error">{err}</p>}
-          <button type="submit" disabled={!ready || props.disabled}>
-            Review
+          <button type="submit" disabled={!ready || props.disabled || quoting}>
+            {quoting ? 'Preparing' : 'Review'}
           </button>
         </form>
       ) : (
@@ -517,10 +568,10 @@ function SendCard(props: {
             <dt>Amount</dt>
             <dd>{amount} APE</dd>
             <dt>Network fee</dt>
-            <dd>Paid from your balance</dd>
+            <dd>Up to {fmt(review.maxFee)} APE, unused part is refunded</dd>
           </dl>
           <div className="row">
-            <button className="secondary" disabled={sending} onClick={() => setReview(false)}>
+            <button className="secondary" disabled={sending} onClick={() => setReview(null)}>
               Edit
             </button>
             <button disabled={sending} onClick={confirmSend}>

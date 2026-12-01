@@ -39,7 +39,7 @@ import {
   toPackedUserOperation,
   type UserOperation,
 } from 'viem/account-abstraction';
-import { FACTORY, ACCOUNT_CODEHASH, PAYMASTER, accountAbi, accountAddress, factoryAbi } from '../src/contracts.ts';
+import { FACTORY, ACCOUNT_CODEHASH, PAYMASTER, RESCUE, accountAbi, accountAddress, factoryAbi, rescueAbi } from '../src/contracts.ts';
 
 // Gas the relayer is willing to front per operation. Deploying an account costs
 // about 1.75M gas and XMSS validation 200k to 280k depending on the digest. The
@@ -55,9 +55,10 @@ const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
 const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
 const MAX_CALLDATA_BYTES = 8 * 1024;
-const PAYMASTER_MIN_DEPOSIT = 400_000_000_000_000_000n; // 0.4 APE, a couple of resets' prefund
-const PAYMASTER_TOPUP = 200_000_000_000_000_000n;
-const PAYMASTER_DAILY_TOPUP = 1_000_000_000_000_000_000n;
+/** Log the gist of an error only: viem's full messages carry request bodies with signed operations. */
+const short = (e: unknown) => String((e as { shortMessage?: string }).shortMessage ?? (e as Error).message ?? e).split('\n')[0].slice(0, 200);
+/** Most the relayer adds to the paymaster's deposit in a day. */
+const PAYMASTER_DAILY_TOPUP = 2_000_000_000_000_000_000n;
 // Room the handleOps transaction needs beyond the op's own limits: EntryPoint
 // bookkeeping, the 63/64 rule and the refund. Without it an op that burns its
 // whole call gas could run the outer transaction out of gas at our expense.
@@ -127,7 +128,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     }
     const n = (hits.get(client) ?? 0) + 1;
     hits.set(client, n);
-    return n > RATE_LIMIT_PER_MINUTE;
+    // An IPv6 /48 holds 65,536 /64s; give the whole block a shared budget too.
+    const block = client.endsWith('::/64') ? client.split(':').slice(0, 3).join(':') + '::/48' : null;
+    const m = block ? (hits.get(block) ?? 0) + 1 : 0;
+    if (block) hits.set(block, m);
+    return n > RATE_LIMIT_PER_MINUTE || m > RATE_LIMIT_PER_MINUTE * 8;
   }
 
   function parseOp(raw: unknown): UserOperation<'0.7'> {
@@ -285,27 +290,6 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     );
   const word = async (address: Address, slot: Hex) => toHex(BigInt((await publicClient.getStorageAt({ address, slot })) || '0x0'), { size: 32 });
 
-  /**
-   * Keep QuantaPaymaster able to pay: the EntryPoint wants a whole reset's
-   * prefund on deposit before it uses it. Refill from the relayer's float when
-   * it runs low, at most PAYMASTER_DAILY_TOPUP a day.
-   */
-  async function topUpPaymaster() {
-    try {
-      const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
-      if (deposit >= PAYMASTER_MIN_DEPOSIT) return;
-      const day = Math.floor(Date.now() / 86_400_000);
-      const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
-      if (spent + PAYMASTER_TOPUP > PAYMASTER_DAILY_TOPUP) return;
-      await store.put(`topup:${day}`, (spent + PAYMASTER_TOPUP).toString());
-      await serial(() =>
-        wallet.writeContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'depositTo', args: [PAYMASTER as Address], value: PAYMASTER_TOPUP }),
-      );
-    } catch (e) {
-      console.error(e);
-    }
-  }
-
   async function banned(...ids: string[]) {
     for (const id of ids) if (((await store.get<number>(`ban:${id}`)) ?? 0) > Date.now()) return true;
     return false;
@@ -347,7 +331,20 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       if (!baseFeePerGas || op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
 
       const hash = getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
-      const request = { address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [[toPackedUserOperation(op)], wallet.account.address] } as const;
+      const packed = toPackedUserOperation(op);
+      // A paid reset goes through QuantaRescue, which first deposits whatever
+      // the paymaster is short of this operation's prefund, in the same
+      // transaction: draining the paymaster beforehand can not block it.
+      let topUp = 0n;
+      if (op.paymaster) {
+        const prefund =
+          (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + op.paymasterVerificationGasLimit! + op.paymasterPostOpGasLimit!) * op.maxFeePerGas;
+        const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
+        if (deposit < prefund) topUp = prefund - deposit;
+      }
+      const request = op.paymaster
+        ? ({ address: RESCUE as Address, abi: rescueAbi, functionName: 'depositAndHandle', args: [PAYMASTER as Address, [packed], wallet.account.address], value: topUp } as const)
+        : ({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [[packed], wallet.account.address] } as const);
       // The relayer pays the base fee at most twice over, whatever the op allows.
       const maxFeePerGas = op.maxFeePerGas > baseFeePerGas * 2n ? baseFeePerGas * 2n : op.maxFeePerGas;
 
@@ -356,6 +353,12 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         await publicClient.simulateContract({ ...request, account: wallet.account } as never);
       } catch (e) {
         throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
+      }
+      if (topUp) {
+        const day = Math.floor(Date.now() / 86_400_000);
+        const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+        if (spent + topUp > PAYMASTER_DAILY_TOPUP) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', -32000);
+        await store.put(`topup:${day}`, (spent + topUp).toString());
       }
 
       // The transaction is only valid while the state it was simulated against
@@ -392,7 +395,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           try {
             // Estimates gas again inside the queue, which catches state that
             // changed since the simulation before anything is signed.
-            prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
+            prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, value: topUp, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
           } catch {
             throw new RpcError('account state changed, try again', -32500);
           }
@@ -402,7 +405,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           try {
             await sender.request({ method: 'eth_sendRawTransactionConditional', params: [raw, condition] } as never);
           } catch (e) {
-            console.error(e);
+            console.error(short(e));
             // A rejected condition is a definite no; anything else might still
             // have been accepted, so say so rather than inviting a retry.
             const code = (e as { code?: number; cause?: { code?: number } }).code ?? (e as { cause?: { code?: number } }).cause?.code;
@@ -427,7 +430,6 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         throw e;
       }
 
-      if (op.paymaster) void topUpPaymaster();
       receipts.set(hash, txHash!);
       if (receipts.size > 1000) receipts.delete(receipts.keys().next().value!);
       publicClient
@@ -437,9 +439,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           // key and that client for a week (recovery resets excepted).
           if (r.status !== 'success') {
             if (reset) {
-              // Never ban an account for a reset, but do refuse the client.
+              // Never ban anyone for a reset: a thief racing the owner can make
+              // it revert, and the owner's restore must still go through.
               await store.put(`resetfail:${key}`, Date.now() + RESET_COOLDOWN_MS);
-              await store.put(`ban:${client}`, Date.now() + BAN_MS);
             } else {
               await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
               await store.put(`ban:${client}`, Date.now() + BAN_MS);
@@ -451,7 +453,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       return hash;
     } catch (e) {
       if (e instanceof RpcError) throw e;
-      console.error(e); // details stay in the logs, never in the reply
+      console.error(short(e)); // details stay in the logs, never in the reply
       throw new RpcError('relayer could not submit, try again shortly', -32000);
     }
   }
@@ -505,7 +507,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         return `${r.data.errorName}(${(r.data.args ?? []).map(String).join(', ')})`;
       }
     }
-    console.error(e);
+    console.error(short(e));
     return 'reverted';
   }
 
@@ -531,6 +533,12 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           checkEntryPoint(p[1]);
           result = await send(parseOp(p[0]), client);
           break;
+        case 'quanta_busy':
+          // Lets a wallet wait for this account's previous operation to settle
+          // before it signs the next one, instead of having a signature refused.
+          if (typeof p[0] !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(p[0])) throw new RpcError('bad address');
+          result = inFlight.has(p[0].toLowerCase());
+          break;
         case 'eth_getUserOperationReceipt':
           result = await receipt(p[0]);
           break;
@@ -541,7 +549,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     } catch (e) {
       const code = e instanceof RpcError ? e.code : -32603;
       const message = e instanceof RpcError ? e.message : 'internal error';
-      if (!(e instanceof RpcError)) console.error(e);
+      if (!(e instanceof RpcError)) console.error(short(e));
       return { jsonrpc: '2.0', id, error: { code, message } };
     }
   };

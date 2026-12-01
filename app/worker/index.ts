@@ -1,7 +1,7 @@
 // Cloudflare Worker: serves the wallet, the relayer at /api/relay and the
-// device link mailbox at /api/pair. All API state lives in one Durable
-// Object, so the per account lock, the submission queue and the mailbox are
-// consistent across the whole deployment, not per instance.
+// device link mailbox at /api/pair. The relayer and the mailbox each live in
+// one Durable Object, so the per account lock, the submission queue and the
+// mailbox are consistent across the whole deployment, not per instance.
 import { DurableObject } from 'cloudflare:workers';
 import { createRelayer } from '../relayer/handler.ts';
 import { createPairing } from '../relayer/pairing.ts';

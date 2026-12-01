@@ -78,13 +78,14 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
           if (n) bump(n);
         }
       }
-      for await (const [k, at] of each<number>('used:')) if (Date.now() - at > KEEP_MS) await store.delete(k);
+      // Counts first: a long tombstone pass must never leave them stuck high.
       await store.put('meta:count', live);
       for await (const [k] of each<number>('client:')) {
         const n = perClient.get(k.slice('client:'.length)) ?? 0;
         if (n) await store.put(k, n);
         else await store.delete(k);
       }
+      for await (const [k, at] of each<number>('used:')) if (Date.now() - at > KEEP_MS) await store.delete(k);
     } finally {
       await schedule(Date.now() + TTL_MS);
     }

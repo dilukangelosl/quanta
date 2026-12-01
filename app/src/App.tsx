@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNo
 import { formatEther, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
-import { formatCode } from './pairing.ts';
+import { LINK_CHARS, formatCode } from './pairing.ts';
 
 const EXPLORER = 'https://apescan.io';
 const IDLE_LOCK_MS = 15 * 60_000;
@@ -14,10 +14,11 @@ export default function App() {
   const [session, setSession] = useState<W.Session | null>(null);
   const [status, setStatus] = useState<W.Status | null>(null);
   const [syncError, setSyncError] = useState('');
+  const [persistent, setPersistent] = useState<boolean | null>(null);
 
   useEffect(() => {
     W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
-    W.persistStorage();
+    W.persistStorage().then(setPersistent);
   }, []);
 
   const enter = useCallback(async (s: W.Session) => {
@@ -80,6 +81,12 @@ export default function App() {
         )}
       </main>
       <footer className="foot">
+        {persistent === false && (
+          <p className="warn small">
+            This browser may clear this wallet's storage. Install it (Add to Home Screen) or use the extension, and keep
+            your recovery phrase safe.
+          </p>
+        )}
         Unaudited software on ApeChain mainnet. Keep only small amounts here.{' '}
         <a href="https://github.com/dilukangelosl/quanta" target="_blank" rel="noreferrer">
           Source
@@ -144,12 +151,12 @@ function Generating({ label }: { label: string }) {
 function PasswordFields({ onSubmit, cta }: { onSubmit: (pw: string) => void; cta: string }) {
   const [pw, setPw] = useState('');
   const [pw2, setPw2] = useState('');
-  const err = pw.length > 0 && pw.length < 10 ? 'Use at least 10 characters' : pw2 && pw !== pw2 ? "Passwords don't match" : '';
+  const err = pw.length > 0 && pw.length < 12 ? 'Use at least 12 characters' : pw2 && pw !== pw2 ? "Passwords don't match" : '';
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (!err && pw.length >= 10 && pw === pw2) onSubmit(pw);
+        if (!err && pw.length >= 12 && pw === pw2) onSubmit(pw);
       }}
     >
       <label>
@@ -162,7 +169,7 @@ function PasswordFields({ onSubmit, cta }: { onSubmit: (pw: string) => void; cta
       </label>
       <p className="muted small">Encrypts this device's key. It never leaves this device.</p>
       {err && <p className="error">{err}</p>}
-      <button type="submit" disabled={!!err || pw.length < 10 || pw !== pw2}>
+      <button type="submit" disabled={!!err || pw.length < 12 || pw !== pw2}>
         {cta}
       </button>
     </form>
@@ -260,7 +267,6 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
 
 function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: () => void }) {
   const [phrase, setPhrase] = useState('');
-  const [removeOthers, setRemoveOthers] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [replacing, setReplacing] = useState(false);
@@ -271,7 +277,7 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
     setBusy(true);
     setError('');
     try {
-      onDone(await W.restoreWallet(phrase, pw, removeOthers));
+      onDone(await W.restoreWallet(phrase, pw));
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -295,14 +301,10 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
         />
       </label>
       {phrase && !valid && <p className="muted small">Not a valid 24 word phrase yet.</p>}
-      <label className="check">
-        <input type="checkbox" checked={removeOthers} onChange={(e) => setRemoveOthers(e.target.checked)} />
-        Remove all other devices from the account
-      </label>
       <div className="note">
-        Use this when your devices are lost or stolen. To add a device you still have access to, use{' '}
-        <strong>Link to a wallet on another device</strong> instead. Restoring also replaces your recovery key, so
-        keep the same 24 words: they still work.
+        <strong>Restoring removes every other device from the account</strong> and replaces your recovery key (the
+        same 24 words keep working). Use it when your devices are lost or stolen. To add a device you still have, use{' '}
+        <strong>Link to a wallet on another device</strong> instead.
       </div>
       {error && <p className="error">{error}</p>}
       {valid ? (
@@ -321,8 +323,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   const [step, setStep] = useState<'password' | 'busy' | 'code' | 'confirm'>('password');
   const [pw, setPw] = useState('');
   const [device, setDevice] = useState<W.NewDevice | null>(null);
-  const [code, setCode] = useState('');
-  const [offer, setOffer] = useState<W.LinkOffer | null>(null);
+  const [link, setLink] = useState<{ code: string; commitment: string; secret: string } | null>(null);
   const [typed, setTyped] = useState('');
   const [error, setError] = useState('');
 
@@ -331,7 +332,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     setStep('busy');
     try {
       const d = await W.newDevice();
-      setCode(await W.requestLink(d));
+      setLink(await W.requestLink(d));
       setDevice(d);
       setStep('code');
     } catch (e) {
@@ -341,22 +342,20 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   }
 
   useEffect(() => {
-    if (step !== 'code') return;
+    if (step !== 'code' || !link) return;
     const t = setInterval(async () => {
-      const o = await W.pollLink(code).catch(() => null);
-      if (o) {
-        setOffer(o);
-        setStep('confirm');
-      }
+      const offers = await W.pollLink(link.commitment).catch(() => []);
+      if (offers.length) setStep('confirm');
     }, 3000);
     return () => clearInterval(t);
-  }, [step, code]);
+  }, [step, link]);
 
   async function confirm(e: FormEvent) {
     e.preventDefault();
     setError('');
     try {
-      onDone(await W.finishLink(device!, offer!, typed, pw));
+      const offers = await W.pollLink(link!.commitment);
+      onDone(await W.finishLink(device!, link!.secret, offers, typed, pw));
     } catch (err) {
       setError((err as Error).message);
     }
@@ -378,19 +377,19 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
           </button>
         </>
       )}
-      {step === 'code' && (
+      {(step === 'code' || step === 'confirm') && link && (
         <>
-          <p className="muted">On a device that already has your wallet, open Devices, choose Link a device and enter:</p>
-          <p className="code">{formatCode(code)}</p>
-          <p className="muted small">Waiting for approval. Keep this screen open; the code expires in 15 minutes.</p>
+          <p className="muted">On a device that already has your wallet, open Devices, choose Approve a device and enter:</p>
+          <p className="code">{formatCode(link.code)}</p>
+          <p className="muted small">
+            Only type this into your own Quanta wallet. Nobody from Quanta will ever ask you for it. It expires in 15
+            minutes.
+          </p>
         </>
       )}
-      {step === 'confirm' && offer && (
+      {step === 'confirm' && (
         <form onSubmit={confirm}>
-          <p className="muted">
-            Approved for account <code>{offer.address}</code>. Your other device now shows a 6 character code. Type it
-            here to finish.
-          </p>
+          <p className="muted">Your other device now shows a 6 character code. Type it here to finish.</p>
           <label>
             Confirmation code
             <input autoComplete="off" spellCheck={false} value={typed} onChange={(e) => setTyped(e.target.value)} autoFocus />
@@ -537,7 +536,7 @@ function Home(props: {
           <p className="muted small">
             {session.setup.rotateTo
               ? `One transaction signed with your recovery phrase registers this device, replaces the recovery key${
-                  session.setup.removeOthers ? ' and removes every other device' : ''
+                  ' and removes every other device'
                 }.`
               : 'Send APE to the address above, then activate. One transaction deploys your account and registers this device. A new account costs roughly 0.2 APE in fees.'}{' '}
             After that this app forgets your recovery phrase.
@@ -571,7 +570,6 @@ function Home(props: {
           session={session}
           devices={devs}
           busy={busy}
-          onRemove={(slot) => run('remove', () => W.removeDevice(session, slot))}
           onBusy={(b) => setBusy(b ? 'link' : '')}
           onDone={refresh}
         />
@@ -637,31 +635,55 @@ function DevicesCard(props: {
   session: W.Session;
   devices: W.Device[];
   busy: string;
-  onRemove: (slot: number) => void;
   onBusy: (b: boolean) => void;
   onDone: () => void;
 }) {
   const [code, setCode] = useState('');
-  const [linking, setLinking] = useState(false);
+  const [password, setPassword] = useState('');
+  const [removing, setRemoving] = useState<number | null>(null);
+  const [working, setWorking] = useState(false);
   const [confirmCode, setConfirmCode] = useState('');
   const [error, setError] = useState('');
 
-  async function link(e: FormEvent) {
-    e.preventDefault();
-    setLinking(true);
+  async function act(fn: () => Promise<void>) {
+    setWorking(true);
     setError('');
     props.onBusy(true);
     try {
-      setConfirmCode(await W.linkDevice(props.session, code));
-      setCode('');
+      await W.verifyPassword(props.session, password);
+      await fn();
+      setPassword('');
     } catch (err) {
       setError((err as Error).message);
     } finally {
-      setLinking(false);
+      setWorking(false);
       props.onBusy(false);
       props.onDone();
     }
   }
+
+  const link = (e: FormEvent) => {
+    e.preventDefault();
+    act(async () => {
+      setConfirmCode(await W.linkDevice(props.session, code));
+      setCode('');
+    });
+  };
+
+  const remove = (e: FormEvent) => {
+    e.preventDefault();
+    act(async () => {
+      await W.removeDevice(props.session, removing!);
+      setRemoving(null);
+    });
+  };
+
+  const passwordField = (
+    <label>
+      Your password
+      <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+    </label>
+  );
 
   return (
     <Card title="Devices">
@@ -677,18 +699,28 @@ function DevicesCard(props: {
               </span>
             </div>
             {d.slot !== 0 && d.slot !== props.session.slot && (
-              <button
-                className="ghost"
-                disabled={!!props.busy}
-                onClick={() => confirm(`Remove device ${d.slot}? It will no longer be able to sign.`) && props.onRemove(d.slot)}
-              >
+              <button className="ghost" disabled={!!props.busy} onClick={() => (setRemoving(d.slot), setError(''))}>
                 Remove
               </button>
             )}
           </li>
         ))}
       </ul>
-      {confirmCode ? (
+      {removing !== null ? (
+        <form onSubmit={remove}>
+          <p className="muted small">Device {removing} will no longer be able to sign. Enter your password to confirm.</p>
+          {passwordField}
+          {error && <p className="error">{error}</p>}
+          <div className="row">
+            <button type="button" className="secondary" onClick={() => setRemoving(null)}>
+              Cancel
+            </button>
+            <button type="submit" disabled={working || !password}>
+              {working ? 'Removing' : 'Remove device'}
+            </button>
+          </div>
+        </form>
+      ) : confirmCode ? (
         <div className="note">
           <strong>Device approved.</strong> Type this code on the new device to finish:
           <p className="code">{confirmCode}</p>
@@ -698,19 +730,28 @@ function DevicesCard(props: {
         </div>
       ) : (
         <form onSubmit={link}>
+          <div className="note">
+            <strong>Only approve a device you are holding right now.</strong> An approved device can spend everything in
+            this account. Never enter a code someone sent you or a website showed you.
+          </div>
           <label>
-            Link a device
+            Approve a device
             <input
-              placeholder="Code shown on the new device"
+              placeholder="20 character code from the new device"
               autoComplete="off"
               spellCheck={false}
               value={code}
               onChange={(e) => setCode(e.target.value)}
             />
           </label>
+          {passwordField}
           {error && <p className="error">{error}</p>}
-          <button type="submit" className="secondary" disabled={linking || !!props.busy || code.replace(/[\s-]/g, '').length !== 12}>
-            {linking ? 'Approving' : 'Approve device'}
+          <button
+            type="submit"
+            className="secondary"
+            disabled={working || !!props.busy || code.replace(/[\s-]/g, '').length !== LINK_CHARS || !password}
+          >
+            {working ? 'Approving' : 'Approve device'}
           </button>
         </form>
       )}

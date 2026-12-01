@@ -4,22 +4,26 @@
 //  * The account has one key tree per signer slot, each with its own on chain
 //    leaf counter. Slot 0 is the recovery key, derived from the 24 word
 //    phrase. Every device has its own random secret and its own slot.
-//  * The phrase is only held (encrypted) until the setup operation that
-//    registers this device has landed. After that it is wiped, and the phrase
-//    on paper is the only copy.
+//  * The phrase is only held (encrypted) until the chain shows the setup
+//    operation landed. After that it is wiped, and the paper is the only copy.
 //  * Leaf counters live in IndexedDB keyed by account and public seed. Every
 //    write is max(stored, new), under one Web Lock, committed with strict
-//    durability before the signature exists. A device that loses its storage
-//    loses its secret too, so storage loss can never lead to key reuse.
-//  * Vaults are bound to the account address, the slot and the recovery key.
-//    Addresses, operation hashes and receipts are computed or checked locally.
-//    Relayer gas suggestions are capped before anything is signed.
+//    durability before the signature exists. A device's secret and counters
+//    live in the same database, so storage loss loses the device, it never
+//    reuses a key.
+//  * Vaults are bound to the account address and the recovery key. Addresses,
+//    operation hashes and receipts are computed or checked locally. Relayer
+//    gas suggestions are capped before anything is signed.
 import {
   bytesToHex,
+  concat,
   createPublicClient,
+  encodeAbiParameters,
   encodeFunctionData,
   hexToBytes,
   http,
+  parseAbiParameters,
+  toFunctionSelector,
   type Address,
   type Hex,
 } from 'viem';
@@ -38,20 +42,22 @@ import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bi
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyId, type KeyTree } from '@quanta/sdk';
 import { FACTORY, accountAbi, accountAddress, factoryAbi } from './contracts.ts';
-import { confirmCode, linkCode, normalizeCode, type DeviceKey } from './pairing.ts';
+import { commitment, confirmCode, newSecret, normalizeCode, parseLinkCode, type DeviceKey } from './pairing.ts';
 
-export const HEIGHT = 10; // 1024 signatures per key tree
+export const HEIGHT = 10; // 1024 signatures per device key tree
+/** The recovery tree is taller so restores have more leaves to pick from. */
+export const RECOVERY_HEIGHT = 12;
 export const ROTATE_BELOW = 64;
-/** Leaves at the end of every tree that only a rotation may use. */
+/** Leaves at the end of every device tree that only a rotation may use. */
 export const RESERVE = 4;
 export const MAX_SLOTS = 16;
 const SEND_LIMIT = (1 << HEIGHT) - RESERVE;
-// A restore signs with the recovery tree at nextLeaf + margin + jitter: the
-// margin covers operations still in flight from before, the jitter makes two
-// restores started at once pick different leaves. Each restore also rotates
-// the recovery key, so a recovery tree signs at most twice in its life.
+// A restore signs with the recovery tree at a uniformly random leaf above
+// nextLeaf + margin. The margin covers operations still in flight from
+// before; the randomness makes two uncoordinated restores pick different
+// leaves (about 1 in 4,000 for a pair at height 12). Each restore also
+// rotates the recovery key, so a recovery tree signs at most twice in its life.
 const RESTORE_MARGIN = 32;
-const RESTORE_JITTER = 512;
 const MAX_EPOCH_SEARCH = 4096;
 const PBKDF2_ITERATIONS = 600_000;
 const API = import.meta.env.VITE_API_BASE || '';
@@ -62,8 +68,13 @@ const PENDING_HOLD_MS = 3 * 60_000;
 // these; anything above is treated as an attempt to drain the account in fees.
 const MAX_PVG = 250_000n;
 const MAX_VGL_DEPLOYED = 400_000n;
-const MAX_VGL_WITH_DEPLOY = 1_800_000n;
+const MAX_VGL_WITH_DEPLOY = 2_600_000n;
 const MAX_CGL = 3_000_000n;
+
+const EXECUTE = toFunctionSelector(
+  'executeUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32)',
+);
+const CALLS = parseAbiParameters('(address target, uint256 value, bytes data)[]');
 
 export const publicClient = createPublicClient({ chain: apeChain, transport: http() });
 const bundler = createBundlerClient({
@@ -83,20 +94,19 @@ type Sealed = { salt: string; iv: string; ct: string };
 type Call = { to: Address; value?: bigint; data?: Hex };
 
 interface Setup {
-  /** The 24 word entropy, sealed. Wiped once setup lands. */
+  /** The 24 word entropy, sealed. Wiped once the chain shows setup landed. */
   vault: Sealed;
   /** Recovery tree that signs the setup operation. */
   epoch: number;
   leaves: string;
   /** Leaf the setup operation signs with. */
   leaf: number;
-  /** Restore only: rotate recovery to this key and remove every other device. */
+  /** Restore only: rotate the recovery key to this and remove every device. */
   rotateTo?: DeviceKey;
-  removeOthers?: boolean;
 }
 
 interface Stored {
-  v: 3;
+  v: 4;
   address: Address;
   /** Slot this device signs from, 0 until setup assigns one. */
   slot: number;
@@ -126,7 +136,9 @@ export interface Session {
   tree: KeyTree;
   secret: Uint8Array;
   recovery: DeviceKey;
-  setup?: { master: Uint8Array; tree: KeyTree; leaf: number; rotateTo?: DeviceKey; removeOthers?: boolean };
+  /** Ciphertext of this device's vault: identifies the stored wallet across tabs. */
+  vaultId: string;
+  setup?: { master: Uint8Array; tree: KeyTree; leaf: number; rotateTo?: DeviceKey };
 }
 
 export interface Device {
@@ -136,13 +148,19 @@ export interface Device {
   nextLeaf: number;
 }
 
-const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
+function b64(b: Uint8Array) {
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const normalize = (m: string) => m.trim().toLowerCase().split(/\s+/).join(' ');
-/** Key trees are bound to this chain and height, see sdk KeyId. */
-const keyId = (epoch: number): KeyId => ({ chainId: apeChain.id, epoch, height: HEIGHT });
+/** Key trees are bound to this chain, this factory and their height, see sdk KeyId. */
+const keyId = (epoch: number, height = HEIGHT): KeyId => ({ chainId: apeChain.id, factory: FACTORY, epoch, height });
 const pub = (t: KeyTree): DeviceKey => ({ root: bytesToHex(t.root), pkSeed: bytesToHex(t.pkSeed), height: t.height });
+const randomBelow = (n: number) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+const json = { 'content-type': 'application/json' };
 
 export const newMnemonic = () => generateMnemonic(wordlist, 256);
 export const isValidMnemonic = (m: string) => validateMnemonic(normalize(m), wordlist);
@@ -156,12 +174,13 @@ export const isValidMnemonic = (m: string) => validateMnemonic(normalize(m), wor
 let db: Promise<IDBDatabase> | undefined;
 function idb() {
   return (db ??= new Promise((resolve, reject) => {
-    const req = indexedDB.open('quanta', 2);
+    const req = indexedDB.open('quanta', 3);
     req.onupgradeneeded = () => {
       for (const s of ['floor', 'kv']) if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s);
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('Close other Quanta tabs and reload.'));
   }));
 }
 
@@ -181,12 +200,31 @@ const save = (s: Stored) => kvSet('wallet', s);
 
 export const hasWallet = async () => (await load()) !== undefined;
 
-/** Ask the browser not to evict our storage (matters most on iOS). */
-export const persistStorage = () => navigator.storage?.persist?.().catch(() => false);
+/** Ask the browser not to evict our storage. Resolves to whether it is persistent. */
+export async function persistStorage() {
+  try {
+    return (await navigator.storage?.persisted?.()) || (await navigator.storage?.persist?.()) || false;
+  } catch {
+    return false;
+  }
+}
+
+const withSigner = <T>(fn: () => Promise<T>) => navigator.locks.request('quanta-signer', fn) as Promise<T>;
+
+/** Read, change and write the stored wallet under the signer lock, only if it is still ours. */
+function update(session: Session, change: (s: Stored) => void) {
+  return withSigner(async () => {
+    const s = await load();
+    if (!s || !same(s.address, session.address) || s.vault.ct !== session.vaultId) {
+      throw new Error('Wallet changed in another tab. Reload to continue.');
+    }
+    change(s);
+    await save(s);
+  });
+}
 
 // ---------- leaf counters ----------
 
-const withSigner = <T>(fn: () => Promise<T>) => navigator.locks.request('quanta-signer', fn) as Promise<T>;
 const floorKey = (address: Address, pkSeed: Hex) => `${address.toLowerCase()}:${pkSeed.toLowerCase()}`;
 
 async function getFloor(address: Address, pkSeed: Hex): Promise<number> {
@@ -205,7 +243,7 @@ export async function remaining(session: Session) {
 // ---------- vaults ----------
 
 const bindingOf = (s: Pick<Stored, 'address' | 'recovery'>, label: string) =>
-  new TextEncoder().encode(`quanta.v3|${label}|${s.address.toLowerCase()}|${s.recovery.root}|${s.recovery.pkSeed}`);
+  new TextEncoder().encode(`quanta.v4|${label}|${s.address.toLowerCase()}|${s.recovery.root}|${s.recovery.pkSeed}`);
 
 async function vaultKey(password: string, salt: Uint8Array<ArrayBuffer>) {
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
@@ -235,21 +273,49 @@ async function open(v: Sealed, password: string, aad: Uint8Array<ArrayBuffer>) {
   }
 }
 
-// ---------- keys ----------
-
-function keygen(secret: Uint8Array, epoch: number): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    const w = new Worker(new URL('./keygen.worker.ts', import.meta.url), { type: 'module' });
-    w.onmessage = (e) => (resolve(e.data), w.terminate());
-    w.onerror = (e) => (reject(new Error(e.message)), w.terminate());
-    const copy = secret.slice();
-    w.postMessage({ master: copy, id: keyId(epoch) }, [copy.buffer]); // transferred, not left behind
-  });
+/** Re-check the password before sensitive actions (linking or removing devices). */
+export async function verifyPassword(session: Session, password: string) {
+  const s = await load();
+  if (!s || s.vault.ct !== session.vaultId) throw new Error('Wallet changed in another tab. Reload to continue.');
+  (await open(s.vault, password, bindingOf(s, 'device'))).fill(0);
 }
 
-async function tree(secret: Uint8Array, epoch: number) {
-  const leaves = await keygen(secret, epoch);
-  return { leaves, tree: loadKeyTree(secret, keyId(epoch), leaves) };
+// ---------- keys ----------
+
+/** Derive one key tree's leaves in parallel, one worker per core. */
+async function keygen(secret: Uint8Array, id: KeyId): Promise<Uint8Array> {
+  const count = 1 << id.height;
+  const workers = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8));
+  const per = Math.ceil(count / workers);
+  const parts = await Promise.all(
+    Array.from({ length: workers }, (_, i) => {
+      const from = i * per;
+      const to = Math.min(count, from + per);
+      if (from >= to) return Promise.resolve(new Uint8Array(0));
+      return new Promise<Uint8Array>((resolve, reject) => {
+        const w = new Worker(new URL('./keygen.worker.ts', import.meta.url), { type: 'module' });
+        w.onmessage = (e) => (resolve(e.data), w.terminate());
+        w.onerror = (e) => (reject(new Error(e.message)), w.terminate());
+        const copy = secret.slice();
+        w.postMessage({ master: copy, id, from, to }, [copy.buffer]); // transferred, not left behind
+      });
+    }),
+  );
+  const out = new Uint8Array(count * 32);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+async function tree(secret: Uint8Array, epoch: number, height = HEIGHT) {
+  const id = keyId(epoch, height);
+  const leaves = await keygen(secret, id);
+  // Leaves come from our own workers running the same code; spot checks catch a
+  // broken worker, the chain root check in sync catches anything else.
+  return { leaves, tree: loadKeyTree(secret, id, leaves, 4) };
 }
 
 /** A fresh device: random secret and its first key tree. */
@@ -259,8 +325,8 @@ export async function newDevice() {
 }
 export type NewDevice = Awaited<ReturnType<typeof newDevice>>;
 
-function findEpoch(secret: Uint8Array, onchainSeed: Hex) {
-  for (let e = 0; e < MAX_EPOCH_SEARCH; e++) if (same(bytesToHex(publicSeed(secret, keyId(e))), onchainSeed)) return e;
+function findEpoch(secret: Uint8Array, onchainSeed: Hex, height: number) {
+  for (let e = 0; e < MAX_EPOCH_SEARCH; e++) if (same(bytesToHex(publicSeed(secret, keyId(e, height))), onchainSeed)) return e;
   return -1;
 }
 
@@ -269,13 +335,12 @@ const isDeployed = async (address: Address) => {
   return !!code && code !== '0x';
 };
 
+const readKey = (address: Address, slot: number) =>
+  publicClient.readContract({ address, abi: accountAbi, functionName: 'keys', args: [BigInt(slot)] });
+
 export async function devices(address: Address): Promise<Device[]> {
   if (!(await isDeployed(address))) return [];
-  const all = await Promise.all(
-    Array.from({ length: MAX_SLOTS }, (_, slot) =>
-      publicClient.readContract({ address, abi: accountAbi, functionName: 'keys', args: [BigInt(slot)] }),
-    ),
-  );
+  const all = await Promise.all(Array.from({ length: MAX_SLOTS }, (_, slot) => readKey(address, slot)));
   return all
     .map(([root, pkSeed, nextLeaf], slot) => ({ slot, root, pkSeed, nextLeaf }))
     .filter((d) => BigInt(d.root) !== 0n);
@@ -284,61 +349,70 @@ export async function devices(address: Address): Promise<Device[]> {
 async function freeSlot(address: Address) {
   const used = new Set((await devices(address)).map((d) => d.slot));
   for (let s = 1; s < MAX_SLOTS; s++) if (!used.has(s)) return s;
-  throw new Error('All 15 device slots are in use. Remove a device first.');
+  return null;
 }
 
 const accountNonce = (address: Address, slot: number) =>
   publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [address, BigInt(slot)] });
 
-// ---------- create, restore, link ----------
+// ---------- create and restore ----------
 
 /** New wallet: recovery key from the phrase, a fresh key for this device. */
 export function createWallet(mnemonic: string, password: string) {
-  return setUp(mnemonic, password, false, false);
+  return setUp(mnemonic, password, false);
 }
 
-/** Restore from the phrase onto this device. Rotates the recovery key, and optionally removes every other device. */
-export function restoreWallet(mnemonic: string, password: string, removeOthers: boolean) {
-  return setUp(mnemonic, password, true, removeOthers);
+/** Restore from the phrase onto this device: rotates the recovery key and removes every other device. */
+export function restoreWallet(mnemonic: string, password: string) {
+  return setUp(mnemonic, password, true);
 }
 
-async function setUp(mnemonic: string, password: string, restore: boolean, removeOthers: boolean): Promise<Session> {
+async function setUp(mnemonic: string, password: string, restore: boolean): Promise<Session> {
   const master = mnemonicToEntropy(normalize(mnemonic), wordlist);
-  const rec0 = await tree(master, 0);
+  const rec0 = await tree(master, 0, RECOVERY_HEIGHT);
   const recovery = pub(rec0.tree);
-  const address = accountAddress(recovery.root, recovery.pkSeed, HEIGHT);
+  const address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
 
   let rec = rec0;
   let recEpoch = 0;
   let leaf = 0;
   let rotateTo: DeviceKey | undefined;
   if (restore) {
+    let next = 0;
     if (await isDeployed(address)) {
-      const [root, pkSeed, nextLeaf] = await publicClient.readContract({ address, abi: accountAbi, functionName: 'keys', args: [0n] });
-      recEpoch = findEpoch(master, pkSeed);
+      const [root, pkSeed, nextLeaf] = await readKey(address, 0);
+      recEpoch = findEpoch(master, pkSeed, RECOVERY_HEIGHT);
       if (recEpoch < 0) throw new Error('This recovery phrase does not control this account');
-      if (recEpoch !== 0) rec = await tree(master, recEpoch);
+      if (recEpoch !== 0) rec = await tree(master, recEpoch, RECOVERY_HEIGHT);
       if (!same(bytesToHex(rec.tree.root), root)) throw new Error('On chain recovery key does not match this phrase');
-      leaf = nextLeaf;
+      next = nextLeaf;
     }
-    leaf += RESTORE_MARGIN + (crypto.getRandomValues(new Uint32Array(1))[0] % RESTORE_JITTER);
-    rotateTo = pub((await tree(master, recEpoch + 1)).tree);
+    const lo = next + RESTORE_MARGIN;
+    const hi = 1 << RECOVERY_HEIGHT;
+    if (hi - lo < 256) throw new Error('The recovery key is nearly used up. Restore is not safe; contact support.');
+    leaf = lo + randomBelow(hi - lo);
+    const next0 = await tree(master, recEpoch + 1, RECOVERY_HEIGHT);
+    rotateTo = pub(next0.tree);
+    next0.tree.skSeed.fill(0);
   }
   if (rec !== rec0) rec0.tree.skSeed.fill(0);
 
   const device = await newDevice();
   const id = { address, recovery };
   const stored: Stored = {
-    v: 3,
+    v: 4,
     ...id,
     slot: 0,
     epoch: 0,
     leaves: b64(device.leaves),
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
-    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, rotateTo, removeOthers },
+    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, rotateTo },
   };
   // Everything that can fail is done; only now replace what is stored.
-  await save(stored);
+  await withSigner(async () => {
+    await raiseFloor(address, bytesToHex(rec.tree.pkSeed), leaf);
+    await save(stored);
+  });
   await kvSet('activity', []);
   return {
     address,
@@ -347,18 +421,23 @@ async function setUp(mnemonic: string, password: string, restore: boolean, remov
     tree: device.tree,
     secret: device.secret,
     recovery,
-    setup: { master, tree: rec.tree, leaf, rotateTo, removeOthers },
+    vaultId: stored.vault.ct,
+    setup: { master, tree: rec.tree, leaf, rotateTo },
   };
 }
 
-/** New device side of linking: publish the public key, get the link code. */
+// ---------- linking ----------
+
+/** New device side: publish the public key and get the code to show. */
 export async function requestLink(device: NewDevice) {
   const key = pub(device.tree);
-  const code = linkCode(apeChain.id, key);
-  const res = await fetch(`${API}/api/pair`, { method: 'POST', body: JSON.stringify(key) });
-  const body = (await res.json()) as { code?: string; error?: string };
-  if (!res.ok || body.code !== code) throw new Error(body.error || 'Link server returned an unexpected code');
-  return code;
+  const c = commitment(apeChain.id, key);
+  const secret = newSecret();
+  const res = await fetch(`${API}/api/pair`, { method: 'POST', headers: json, body: JSON.stringify(key) });
+  const body = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
+  if (!res.ok || body.code !== c) throw new Error(body.error || 'Link server returned an unexpected code');
+  // The secret half of the code is shown to the user and never sent anywhere.
+  return { code: c + secret, commitment: c, secret };
 }
 
 export interface LinkOffer {
@@ -367,57 +446,60 @@ export interface LinkOffer {
   recovery: DeviceKey;
 }
 
-/** New device side: has an existing device registered us yet? */
-export async function pollLink(code: string): Promise<LinkOffer | null> {
-  const res = await fetch(`${API}/api/pair/${code}`);
-  if (!res.ok) return null;
-  return ((await res.json()) as { link?: LinkOffer }).link ?? null;
+/** New device side: offers posted for our code so far (untrusted). */
+export async function pollLink(commitmentCode: string): Promise<LinkOffer[]> {
+  const res = await fetch(`${API}/api/pair/${commitmentCode}`);
+  if (!res.ok) return [];
+  return ((await res.json()) as { offers?: LinkOffer[] }).offers ?? [];
 }
 
 /**
- * New device side: accept the offer only if the confirm code the user typed
- * (shown by the existing device, never sent through the server) matches, and
- * the chain really has our key in that slot of that account.
+ * New device side: keep the one offer whose confirm code matches what the
+ * user typed (computed by the approving device with the secret the server
+ * never saw), then check the account address and the chain.
  */
-export async function finishLink(device: NewDevice, offer: LinkOffer, typedConfirm: string, password: string): Promise<Session> {
+export async function finishLink(device: NewDevice, secret: string, offers: LinkOffer[], typedConfirm: string, password: string): Promise<Session> {
   const key = pub(device.tree);
-  if (normalizeCode(typedConfirm) !== confirmCode(offer.address, offer.slot, key)) {
-    throw new Error('That code does not match. Check it on your other device.');
-  }
-  if (!same(accountAddress(offer.recovery.root, offer.recovery.pkSeed, HEIGHT), offer.address)) {
+  const typed = normalizeCode(typedConfirm);
+  const offer = offers.find((o) => confirmCode(secret, o.address, o.slot, key) === typed);
+  if (!offer) throw new Error('That code does not match. Check it on your other device.');
+  if (offer.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(offer.recovery.root, offer.recovery.pkSeed, RECOVERY_HEIGHT), offer.address)) {
     throw new Error('Link data is inconsistent. Start again.');
   }
-  const [root, pkSeed] = await publicClient.readContract({ address: offer.address, abi: accountAbi, functionName: 'keys', args: [BigInt(offer.slot)] });
+  const [root, pkSeed] = await readKey(offer.address, offer.slot);
   if (!same(root, key.root) || !same(pkSeed, key.pkSeed)) throw new Error('This device is not registered on that account yet.');
 
   const id = { address: offer.address, recovery: offer.recovery };
-  await save({
-    v: 3,
+  const stored: Stored = {
+    v: 4,
     ...id,
     slot: offer.slot,
     epoch: 0,
     leaves: b64(device.leaves),
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
-  });
+  };
+  await withSigner(() => save(stored));
   await kvSet('activity', []);
-  return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery };
+  return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
 }
 
-/** Existing device side: register the device behind `code`. Returns the confirm code to show. */
-export async function linkDevice(session: Session, code: string) {
-  code = normalizeCode(code);
-  const res = await fetch(`${API}/api/pair/${code}`);
+/** Existing device side: register the device behind a 20 character link code. Returns the confirm code to show. */
+export async function linkDevice(session: Session, typedCode: string) {
+  const parsed = parseLinkCode(typedCode);
+  if (!parsed) throw new Error('Enter all 20 characters of the code shown on the new device.');
+  const res = await fetch(`${API}/api/pair/${parsed.commitment}`);
   if (!res.ok) throw new Error('No device is waiting with that code. Codes expire after 15 minutes.');
   const { key } = (await res.json()) as { key: DeviceKey };
-  if (linkCode(apeChain.id, key) !== code || key.height !== HEIGHT) throw new Error('Link server returned a key that does not match the code.');
+  if (commitment(apeChain.id, key) !== parsed.commitment || key.height !== HEIGHT) {
+    throw new Error('Link server returned a key that does not match the code.');
+  }
   const slot = await freeSlot(session.address);
-  await submit(
-    await prepare(session, [selfCall('setKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'),
-    { kind: 'link' },
-  );
+  if (slot === null) throw new Error('All 15 device slots are in use. Remove a device first.');
+  await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'), { kind: 'link' });
   const offer: LinkOffer = { address: session.address, slot, recovery: session.recovery };
-  await fetch(`${API}/api/pair/${code}`, { method: 'POST', body: JSON.stringify(offer) });
-  return confirmCode(session.address, slot, key);
+  const posted = await fetch(`${API}/api/pair/${parsed.commitment}`, { method: 'POST', headers: json, body: JSON.stringify(offer) });
+  if (!posted.ok) throw new Error('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
+  return confirmCode(parsed.secret, session.address, slot, key);
 }
 
 // ---------- unlock and sync ----------
@@ -425,20 +507,23 @@ export async function linkDevice(session: Session, code: string) {
 export async function unlock(password: string): Promise<Session> {
   const s = await load();
   if (!s) throw new Error('No wallet');
-  if (!same(accountAddress(s.recovery.root, s.recovery.pkSeed, HEIGHT), s.address)) throw tampered();
+  if (s.v !== 4 || s.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(s.recovery.root, s.recovery.pkSeed, RECOVERY_HEIGHT), s.address)) {
+    throw tampered();
+  }
   const secret = await open(s.vault, password, bindingOf(s, 'device'));
   const session: Session = {
     address: s.address,
     slot: s.slot,
     epoch: s.epoch,
-    tree: loadKeyTree(secret, keyId(s.epoch), unb64(s.leaves)),
+    tree: loadKeyTree(secret, keyId(s.epoch), unb64(s.leaves), 4),
     secret,
     recovery: s.recovery,
+    vaultId: s.vault.ct,
   };
   if (s.setup) {
     const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
-    const { leaf, rotateTo, removeOthers } = s.setup;
-    session.setup = { master, tree: loadKeyTree(master, keyId(s.setup.epoch), unb64(s.setup.leaves)), leaf, rotateTo, removeOthers };
+    const { leaf, rotateTo } = s.setup;
+    session.setup = { master, tree: loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4), leaf, rotateTo };
   }
   return session;
 }
@@ -448,35 +533,43 @@ const tampered = () => new Error('Wallet data on this device was modified. Resto
 export type Status = 'setup' | 'active' | 'removed';
 
 /**
- * Reconcile with the chain: notice that setup landed, follow a rotation of
- * this device's key, detect removal, and raise the leaf floor.
+ * Reconcile with the chain: find this device's slot, follow a rotation of its
+ * key, detect removal, raise the leaf floor, and once the setup operation's
+ * own EntryPoint event confirms it landed, wipe the phrase.
  */
 export async function sync(session: Session): Promise<{ session: Session; status: Status }> {
   if (!(await isDeployed(session.address))) return { session, status: session.setup ? 'setup' : 'removed' };
   const own = (await devices(session.address)).find((d) => ownEpoch(session, d.pkSeed) >= 0);
   if (!own) return { session, status: session.setup ? 'setup' : 'removed' };
 
-  if (session.setup || own.slot !== session.slot) {
-    // Setup landed (possibly finished by an earlier session): drop the phrase.
-    const s = (await load())!;
-    delete s.setup;
-    s.slot = own.slot;
-    await save(s);
-    if (session.setup) {
-      session.setup.master.fill(0);
-      session.setup.tree.skSeed.fill(0);
-    }
-    session = { ...session, slot: own.slot, setup: undefined };
-  }
   const epoch = ownEpoch(session, own.pkSeed);
   if (epoch !== session.epoch) {
     // A rotation from this device landed after the app last saw it.
     const t = await tree(session.secret, epoch);
     if (!same(bytesToHex(t.tree.root), own.root)) throw tampered();
-    await save({ ...(await load())!, epoch, leaves: b64(t.leaves) });
+    await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
     session.tree.skSeed.fill(0);
     session = { ...session, epoch, tree: t.tree };
+  } else if (!same(bytesToHex(session.tree.root), own.root)) {
+    throw tampered();
   }
+
+  if (own.slot !== session.slot) {
+    await update(session, (s) => (s.slot = own.slot));
+    session = { ...session, slot: own.slot };
+  }
+
+  if (session.setup) {
+    await reconcile(session).catch(() => {});
+    const landed = (await activity()).some((a) => a.kind === 'setup' && a.status === 'success' && a.txHash);
+    if (landed) {
+      await update(session, (s) => delete s.setup);
+      session.setup.master.fill(0);
+      session.setup.tree.skSeed.fill(0);
+      session = { ...session, setup: undefined };
+    }
+  }
+
   const { address } = session;
   const seed = bytesToHex(session.tree.pkSeed);
   await withSigner(() => raiseFloor(address, seed, own.nextLeaf));
@@ -537,34 +630,25 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
         factoryData: encodeFunctionData({
           abi: factoryAbi,
           functionName: 'createAccount',
-          args: [session.recovery.root, session.recovery.pkSeed, HEIGHT],
+          args: [session.recovery.root, session.recovery.pkSeed, RECOVERY_HEIGHT],
         }),
       };
     },
+    // Everything executes through executeUserOp so the account knows the signer.
     async encodeCalls(calls) {
-      if (calls.length === 1) {
-        return encodeFunctionData({
-          abi: accountAbi,
-          functionName: 'execute',
-          args: [calls[0].to, calls[0].value ?? 0n, calls[0].data ?? '0x'],
-        });
-      }
-      return encodeFunctionData({
-        abi: accountAbi,
-        functionName: 'executeBatch',
-        args: [calls.map((c) => ({ target: c.to, value: c.value ?? 0n, data: c.data ?? '0x' }))],
-      });
+      return concat([EXECUTE, encodeAbiParameters(CALLS, [calls.map((c) => ({ target: c.to, value: c.value ?? 0n, data: c.data ?? '0x' }))])]);
     },
     async getStubSignature() {
       // Right size, wrong content, only for gas estimation. Uses the next leaf
       // so validation runs the full verification path a real signature would.
       const zero = new Uint8Array(32);
-      const leaf = Math.min(await getFloor(session.address, seed), (1 << HEIGHT) - 1);
-      return bytesToHex(encodeSignature({ leaf, ots: Array(LEN).fill(zero), path: Array(HEIGHT).fill(zero) }, slot));
+      const leaf = Math.min(await getFloor(session.address, seed), (1 << t.height) - 1);
+      return bytesToHex(encodeSignature({ leaf, ots: Array(LEN).fill(zero), path: Array(t.height).fill(zero) }, slot));
     },
     async signUserOperation(params) {
       const { chainId = apeChain.id, ...op } = params;
       checkGas(op);
+      if (op.nonce >> 64n !== BigInt(slot)) throw new Error('Unexpected nonce lane. Nothing was signed.');
       const hash = getUserOperationHash({
         chainId,
         entryPointAddress: entryPoint07Address,
@@ -573,12 +657,12 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
       });
       return withSigner(async () => {
         const now = await load();
-        if (!now || !same(now.address, session.address) || (!recovery && (now.epoch !== session.epoch || now.slot !== slot))) {
+        if (!now || !same(now.address, session.address) || now.vault.ct !== session.vaultId || (!recovery && (now.epoch !== session.epoch || now.slot !== slot))) {
           throw new Error('Wallet changed in another tab. Reload to continue.');
         }
         if (recovery) await raiseFloor(session.address, seed, session.setup!.leaf);
         const n = await getFloor(session.address, seed);
-        if (n >= (signer === 'device' ? SEND_LIMIT : 1 << HEIGHT)) {
+        if (n >= (signer === 'device' ? SEND_LIMIT : 1 << t.height)) {
           throw new Error(signer === 'device' ? 'Only the keys reserved for rotation are left. Rotate your key first.' : 'Key tree exhausted');
         }
         await raiseFloor(session.address, seed, n + 1); // on disk before the signature exists
@@ -594,7 +678,8 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
   });
 }
 
-const selfCall = <F extends 'setKey' | 'removeKey'>(fn: F, args: readonly unknown[]): Call => ({
+type KeyFn = 'addKey' | 'rotateKey' | 'removeKey' | 'resetDevices';
+const selfCall = (fn: KeyFn, args: readonly unknown[]): Call => ({
   to: '0x' as Address, // replaced with the account address in prepare
   data: encodeFunctionData({ abi: accountAbi, functionName: fn, args } as never),
 });
@@ -699,20 +784,23 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
 }
 
 /**
- * Finish setup: one operation signed by the recovery key that deploys the
- * account if needed and registers this device. A restore also rotates the
- * recovery key and can remove every other device.
+ * Finish setup: one operation signed by the recovery key. It deploys the
+ * account if needed and registers this device; a restore also rotates the
+ * recovery key and removes every other device first.
  */
 export async function finishSetup(session: Session): Promise<Session> {
   const setup = session.setup;
   if (!setup) return session;
-  const others = await devices(session.address);
-  const slot = await freeSlot(session.address);
   const k = pub(session.tree);
+  // A slot that is free right now, so an op from a removed device bundled
+  // after ours can never find its slot alive again (see executeUserOp).
+  const slot = (await freeSlot(session.address)) ?? 1;
   const calls: Call[] = [];
-  if (setup.rotateTo) calls.push(selfCall('setKey', [0n, setup.rotateTo.root, setup.rotateTo.pkSeed, HEIGHT]));
-  if (setup.removeOthers) for (const d of others) if (d.slot !== 0) calls.push(selfCall('removeKey', [BigInt(d.slot)]));
-  calls.push(selfCall('setKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT]));
+  if (setup.rotateTo) {
+    calls.push(selfCall('rotateKey', [setup.rotateTo.root, setup.rotateTo.pkSeed, RECOVERY_HEIGHT]));
+    calls.push(selfCall('resetDevices', []));
+  }
+  calls.push(selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT]));
   await submit(await prepare(session, calls, 'recovery'), { kind: 'setup' });
   return (await sync(session)).session;
 }
@@ -736,11 +824,8 @@ export async function rotate(session: Session): Promise<Session> {
   const epoch = session.epoch + 1; // this device's secret is ours alone, so the next epoch is always unused
   const t = await tree(session.secret, epoch);
   const k = pub(t.tree);
-  await submit(
-    await prepare(session, [selfCall('setKey', [BigInt(session.slot), k.root, k.pkSeed, HEIGHT])], 'rotation'),
-    { kind: 'rotate' },
-  );
-  await save({ ...(await load())!, epoch, leaves: b64(t.leaves) });
+  await submit(await prepare(session, [selfCall('rotateKey', [k.root, k.pkSeed, HEIGHT])], 'rotation'), { kind: 'rotate' });
+  await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
   session.tree.skSeed.fill(0);
   return { ...session, epoch, tree: t.tree };
 }

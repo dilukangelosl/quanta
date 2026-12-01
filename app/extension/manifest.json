@@ -2,12 +2,31 @@
   "manifest_version": 3,
   "name": "Quanta Wallet",
   "description": "Post quantum smart wallet for ApeChain. Hash based keys, no ECDSA.",
-  "version": "0.3.0",
-  "icons": { "16": "icon-16.png", "48": "icon-48.png", "128": "icon-128.png" },
-  "action": { "default_title": "Open Quanta", "default_icon": { "16": "icon-16.png", "48": "icon-48.png" } },
-  "background": { "service_worker": "background.js" },
-  "host_permissions": ["https://rpc.apechain.com/*", "__API_ORIGIN__/*"],
+  "version": "0.4.0",
+  "icons": {
+    "16": "icon-16.png",
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  },
+  "action": {
+    "default_title": "Open Quanta",
+    "default_icon": {
+      "16": "icon-16.png",
+      "48": "icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "host_permissions": [
+    "https://rpc.apechain.com/*",
+    "__API_ORIGIN__/*"
+  ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-  }
+    "extension_pages": "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src https://rpc.apechain.com __API_ORIGIN__; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+  },
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "unlimitedStorage"
+  ]
 }

@@ -1,11 +1,10 @@
-// Key trees take a few seconds in JS, so they are derived off the main thread.
-import { deriveKeyTree, type KeyId } from '@quanta/sdk';
+// Key trees take a while in JS, so leaves are derived off the main thread,
+// split across one worker per core. Only public leaves come back.
+import { deriveLeaves, type KeyId } from '@quanta/sdk';
 
-self.onmessage = (e: MessageEvent<{ master: Uint8Array; id: KeyId }>) => {
-  const { master, id } = e.data;
-  const tree = deriveKeyTree(master, id);
-  const leaves = new Uint8Array(tree.levels[0].length * 32);
-  tree.levels[0].forEach((l, i) => leaves.set(l, i * 32));
+self.onmessage = (e: MessageEvent<{ master: Uint8Array; id: KeyId; from: number; to: number }>) => {
+  const { master, id, from, to } = e.data;
+  const leaves = deriveLeaves(master, id, from, to);
   master.fill(0);
   (self as unknown as Worker).postMessage(leaves, [leaves.buffer]);
 };

@@ -13,5 +13,5 @@ for (const f of ['_headers', 'manifest.webmanifest']) rmSync(`dist-ext/${f}`, { 
 // The web app manifest is for the installable site, not the extension.
 writeFileSync('dist-ext/index.html', readFileSync('dist-ext/index.html', 'utf8').replace(/\s*<link rel="manifest"[^>]*>/, ''));
 for (const f of ['background.js', 'icon-16.png', 'icon-48.png', 'icon-128.png']) cpSync(`extension/${f}`, `dist-ext/${f}`);
-writeFileSync('dist-ext/manifest.json', readFileSync('extension/manifest.json', 'utf8').replace('__API_ORIGIN__', api));
+writeFileSync('dist-ext/manifest.json', readFileSync('extension/manifest.json', 'utf8').replaceAll('__API_ORIGIN__', api));
 console.log(`extension built in dist-ext/ for ${api}`);

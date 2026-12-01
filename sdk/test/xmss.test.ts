@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { deriveKeyTree, loadKeyTree, publicSeed, signWithLeaf, verify, Signer, LEN, type KeyId } from '../src/xmss.ts';
 
 const master = new Uint8Array(32).fill(7);
-const id: KeyId = { chainId: 33139, factory: '0xF573220D418612B14fF2008C26c4f391EfE93B7d', epoch: 0, height: 3 };
+const id: KeyId = { chainId: 33139, factory: '0xfFf139c0686507b29070c40629B8b4811E839096', epoch: 0, height: 3 };
 const tree = deriveKeyTree(master, id);
 const msg = new Uint8Array(32).fill(1);
 

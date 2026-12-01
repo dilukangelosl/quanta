@@ -9,7 +9,7 @@ import { deriveKeyTree, signWithLeaf, encodeSignature } from '../src/xmss.ts';
 const hex = (b: Uint8Array) => '0x' + bytesToHex(b);
 const height = 4;
 const chainId = 33139;
-const factory = '0xF573220D418612B14fF2008C26c4f391EfE93B7d'; // QuantaFactory v5 on ApeChain
+const factory = '0xfFf139c0686507b29070c40629B8b4811E839096'; // QuantaFactory v5.1 on ApeChain
 
 function keySet(label: string, slot: number) {
   const tree = deriveKeyTree(keccak_256(utf8ToBytes(`quanta test vector ${label}, never use for funds`)), { chainId, factory, epoch: 0, height });

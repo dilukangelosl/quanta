@@ -21,8 +21,8 @@ const KEEP_MS = 24 * 60 * 60_000;
 const MAX_ENTRIES = 5_000;
 const MAX_OFFERS = 4;
 /** Live mailbox entries one client (IPv4 address or IPv6 /64) may hold, and one IPv6 /48. */
-const MAX_PER_CLIENT = 3;
-const MAX_PER_48 = 12;
+const MAX_PER_CLIENT = 5;
+const MAX_PER_48 = 20;
 const hex = (v: unknown, bytes: number): v is string => typeof v === 'string' && new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`).test(v);
 /** The IPv6 /48 a client key ("a:b:c:d::/64") belongs to, or null for IPv4. */
 const net48 = (client: string) => (client.endsWith('::/64') ? client.split(':').slice(0, 3).join(':') : null);
@@ -31,10 +31,14 @@ const isKey = (k: unknown): k is DeviceKey => {
   const o = k as DeviceKey;
   return !!o && hex32(o.root) && hex32(o.pkSeed) && Number.isInteger(o.height) && o.height >= 1 && o.height <= 20;
 };
-const cleanKey = (k: DeviceKey): DeviceKey => ({ root: k.root, pkSeed: k.pkSeed, height: k.height });
+// Lowercased, so copies that differ only in letter case collapse into one.
+const cleanKey = (k: DeviceKey): DeviceKey => ({ root: k.root.toLowerCase() as DeviceKey['root'], pkSeed: k.pkSeed.toLowerCase() as DeviceKey['pkSeed'], height: k.height });
 
 type Offer = { address: string; slot: number; recovery: DeviceKey; nonce: string };
-type Entry = { key: DeviceKey; mac: string; at: number; offers: Offer[]; client: string };
+type Entry = { key: DeviceKey; mac: string; at: number; born?: number; offers: Offer[]; client: string };
+// Per client counts are the creation times of that client's links, so a link
+// stops counting the moment it expires instead of at the next sweep.
+const fresh = (times: unknown) => (Array.isArray(times) ? (times as number[]).filter((t) => Date.now() - t <= TTL_MS) : []);
 
 /** `schedule` asks the host to call `sweep` later (a Durable Object alarm). */
 export function createPairing(store: Store, schedule: (at: number) => Promise<void> = async () => {}) {
@@ -65,24 +69,25 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
   async function sweep() {
     try {
       let live = 0;
-      const perClient = new Map<string, number>();
-      const bump = (k: string) => perClient.set(k, (perClient.get(k) ?? 0) + 1);
+      const perClient = new Map<string, number[]>();
+      const bump = (k: string, t: number) => perClient.set(k, [...(perClient.get(k) ?? []), t]);
       for await (const [k, e] of each<Entry>('pair:')) {
         if (expired(e)) {
           await store.put(`used:${k.slice(5)}`, e.at);
           await store.delete(k);
         } else {
           live++;
-          bump(e.client);
+          const t = e.born ?? e.at;
+          bump(e.client, t);
           const n = net48(e.client);
-          if (n) bump(n);
+          if (n) bump(n, t);
         }
       }
       // Counts first: a long tombstone pass must never leave them stuck high.
       await store.put('meta:count', live);
-      for await (const [k] of each<number>('client:')) {
-        const n = perClient.get(k.slice('client:'.length)) ?? 0;
-        if (n) await store.put(k, n);
+      for await (const [k] of each<unknown>('client:')) {
+        const times = fresh(perClient.get(k.slice('client:'.length)));
+        if (times.length) await store.put(k, times);
         else await store.delete(k);
       }
       for await (const [k, at] of each<number>('used:')) if (Date.now() - at > KEEP_MS) await store.delete(k);
@@ -93,7 +98,9 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
 
   /** `client` is the caller's rate limit identity, set by the Worker. */
   async function pair(method: string, path: string, body: unknown, client = 'local') {
-    const code = path.split('/')[3] ?? '';
+    const parts = path.split('/');
+    if (parts.length > 4) return json(404, { error: 'not found' });
+    const code = parts[3] ?? '';
     if (method === 'POST' && !code) {
       // The id and the MAC are derived from a secret only the devices know,
       // so the server can not check them; the approving device does.
@@ -106,13 +113,14 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       await schedule(Date.now() + TTL_MS);
       const n = await count();
       if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
-      const mine = (await store.get<number>(`client:${client}`)) ?? 0;
+      const mine = fresh(await store.get(`client:${client}`));
       const block = net48(client);
-      const mine48 = block ? ((await store.get<number>(`client:${block}`)) ?? 0) : 0;
-      if (mine >= MAX_PER_CLIENT || mine48 >= MAX_PER_48) return json(429, { error: 'too many pending links, wait a few minutes' });
-      await store.put(`pair:${b.id}`, { key, mac: b.mac, at: Date.now(), offers: [], client } satisfies Entry);
-      await store.put(`client:${client}`, mine + 1);
-      if (block) await store.put(`client:${block}`, mine48 + 1);
+      const mine48 = block ? fresh(await store.get(`client:${block}`)) : [];
+      if (mine.length >= MAX_PER_CLIENT || mine48.length >= MAX_PER_48) return json(429, { error: 'too many pending links, wait a few minutes' });
+      const now = Date.now();
+      await store.put(`pair:${b.id}`, { key, mac: b.mac.toLowerCase(), at: now, born: now, offers: [], client } satisfies Entry);
+      await store.put(`client:${client}`, [...mine, now]);
+      if (block) await store.put(`client:${block}`, [...mine48, now]);
       await store.put('meta:count', n + 1);
       await schedule(Date.now() + TTL_MS);
       return json(200, { id: b.id });
@@ -134,7 +142,7 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       ) {
         return json(400, { error: 'bad offer' });
       }
-      const offer: Offer = { address: o.address, slot: o.slot as number, recovery: cleanKey(o.recovery), nonce: o.nonce };
+      const offer: Offer = { address: o.address.toLowerCase(), slot: o.slot as number, recovery: cleanKey(o.recovery), nonce: o.nonce.toLowerCase() };
       if (!e.offers.some((x) => JSON.stringify(x) === JSON.stringify(offer))) {
         if (e.offers.length >= MAX_OFFERS) return json(409, { error: 'too many offers for this code' });
         e.offers.push(offer);

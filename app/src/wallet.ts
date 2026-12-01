@@ -13,14 +13,10 @@
 //  * Gas limits suggested by the relayer are capped before anything is signed.
 import {
   bytesToHex,
-  concat,
   createPublicClient,
-  encodeAbiParameters,
   encodeFunctionData,
-  getContractAddress,
   hexToBytes,
   http,
-  pad,
   type Address,
   type Hex,
 } from 'viem';
@@ -37,9 +33,8 @@ import {
 } from 'viem/account-abstraction';
 import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
-import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyTree } from '@quanta/sdk';
-import { ACCOUNT_INIT_CODE } from './accountInitCode.ts';
-import { FACTORY, accountAbi, factoryAbi } from './contracts.ts';
+import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyId, type KeyTree } from '@quanta/sdk';
+import { FACTORY, accountAbi, accountAddress, factoryAbi } from './contracts.ts';
 
 export const HEIGHT = 10; // 1024 signatures per key tree
 export const ROTATE_BELOW = 64;
@@ -49,9 +44,8 @@ const SEND_LIMIT = (1 << HEIGHT) - RESERVE;
 const RESTORE_MARGIN = 32; // leaves skipped after a restore, see SECURITY.md
 const MAX_EPOCH_SEARCH = 4096;
 const PBKDF2_ITERATIONS = 600_000;
-const STORE = 'quanta.wallet.v1';
-const LEGACY_LEAF = 'quanta.leaf.v1';
-const ACTIVITY = 'quanta.activity.v1';
+const STORE = 'quanta.wallet.v2';
+const ACTIVITY = 'quanta.activity.v2';
 const RELAYER_URL = import.meta.env.VITE_RELAYER_URL || '/api/relay';
 const LOOKBACK = 500_000n; // blocks scanned for a receipt, about three days on ApeChain
 const PENDING_HOLD_MS = 3 * 60_000;
@@ -84,7 +78,7 @@ interface Stored {
   initialPkSeed: Hex;
   epoch: number;
   leaves: string; // base64, public data
-  vault: { salt: string; iv: string; ct: string; bound?: true };
+  vault: { salt: string; iv: string; ct: string };
 }
 
 export interface Activity {
@@ -115,6 +109,8 @@ export const hasWallet = () => load() !== null;
 export const newMnemonic = () => generateMnemonic(wordlist, 256);
 export const isValidMnemonic = (m: string) => validateMnemonic(normalize(m), wordlist);
 const normalize = (m: string) => m.trim().toLowerCase().split(/\s+/).join(' ');
+/** Key sets are bound to this chain and height, see sdk KeyId. */
+const keyId = (epoch: number): KeyId => ({ chainId: apeChain.id, epoch, height: HEIGHT });
 
 // ---------- leaf counters ----------
 //
@@ -156,7 +152,7 @@ async function raiseFloor(address: Address, epoch: number, next: number) {
 
 async function knownEpochs(address: Address): Promise<number[]> {
   const p = `${address.toLowerCase()}:`;
-  const keys = await floorTx('readonly', (s) => s.getAllKeys(IDBKeyRange.bound(p, p + '￿')));
+  const keys = await floorTx('readonly', (s) => s.getAllKeys(IDBKeyRange.bound(p, p + '\uffff')));
   return keys.map((k) => Number(String(k).slice(p.length)));
 }
 
@@ -186,14 +182,13 @@ async function seal(master: Uint8Array, password: string, id: Identity): Promise
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await vaultKey(password, salt);
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: bindingOf(id) }, key, new Uint8Array(master));
-  return { salt: b64(salt), iv: b64(iv), ct: b64(new Uint8Array(ct)), bound: true };
+  return { salt: b64(salt), iv: b64(iv), ct: b64(new Uint8Array(ct)) };
 }
 
-async function open(vault: Stored['vault'], password: string, id?: Identity) {
+async function open(vault: Stored['vault'], password: string, id: Identity) {
   try {
     const key = await vaultKey(password, unb64(vault.salt));
-    const params: AesGcmParams = { name: 'AES-GCM', iv: unb64(vault.iv) };
-    if (id) params.additionalData = bindingOf(id);
+    const params = { name: 'AES-GCM', iv: unb64(vault.iv), additionalData: bindingOf(id) };
     return new Uint8Array(await crypto.subtle.decrypt(params, key, unb64(vault.ct)));
   } catch {
     throw new Error('Wrong password');
@@ -208,18 +203,12 @@ function keygen(master: Uint8Array, epoch: number): Promise<Uint8Array> {
     w.onmessage = (e) => (resolve(e.data), w.terminate());
     w.onerror = (e) => (reject(new Error(e.message)), w.terminate());
     const copy = master.slice();
-    w.postMessage({ master: copy, epoch, height: HEIGHT }, [copy.buffer]); // transferred, not left behind
+    w.postMessage({ master: copy, id: keyId(epoch) }, [copy.buffer]); // transferred, not left behind
   });
 }
 
 /** CREATE2 address from the epoch 0 key, computed locally. */
-function predictAddress(root: Hex, pkSeed: Hex): Address {
-  const args = encodeAbiParameters(
-    [{ type: 'address' }, { type: 'bytes32' }, { type: 'bytes32' }, { type: 'uint8' }],
-    [entryPoint07Address, root, pkSeed, HEIGHT],
-  );
-  return getContractAddress({ opcode: 'CREATE2', from: FACTORY, salt: pad('0x0'), bytecode: concat([ACCOUNT_INIT_CODE, args]) });
-}
+const predictAddress = (root: Hex, pkSeed: Hex) => accountAddress(root, pkSeed, HEIGHT);
 
 interface ChainState {
   deployed: boolean;
@@ -250,7 +239,7 @@ const accountNonce = (address: Address) =>
 export async function createWallet(mnemonic: string, password: string, restore: boolean): Promise<Session> {
   const master = mnemonicToEntropy(normalize(mnemonic), wordlist);
   const leaves0 = await keygen(master, 0);
-  const tree0 = loadKeyTree(master, 0, HEIGHT, leaves0);
+  const tree0 = loadKeyTree(master, keyId(0), leaves0);
   const id: Identity = {
     address: predictAddress(bytesToHex(tree0.root), bytesToHex(tree0.pkSeed)),
     initialRoot: bytesToHex(tree0.root),
@@ -268,7 +257,7 @@ export async function createWallet(mnemonic: string, password: string, restore: 
       if (epoch !== 0) {
         leaves = await keygen(master, epoch);
         tree0.skSeed.fill(0);
-        tree = loadKeyTree(master, epoch, HEIGHT, leaves);
+        tree = loadKeyTree(master, keyId(epoch), leaves);
       }
       if (!same(bytesToHex(tree.root), state.root!)) throw new Error('On chain key does not match this phrase');
     }
@@ -286,7 +275,7 @@ export async function createWallet(mnemonic: string, password: string, restore: 
 }
 
 function findEpoch(master: Uint8Array, onchainSeed: Hex) {
-  for (let e = 0; e < MAX_EPOCH_SEARCH; e++) if (same(bytesToHex(publicSeed(master, e)), onchainSeed)) return e;
+  for (let e = 0; e < MAX_EPOCH_SEARCH; e++) if (same(bytesToHex(publicSeed(master, keyId(e))), onchainSeed)) return e;
   throw new Error('This recovery phrase does not control this account');
 }
 
@@ -294,25 +283,8 @@ export async function unlock(password: string): Promise<Session> {
   const s = load();
   if (!s) throw new Error('No wallet');
   if (!same(predictAddress(s.initialRoot, s.initialPkSeed), s.address)) throw tampered();
-  let master: Uint8Array;
-  if (s.vault.bound) {
-    master = await open(s.vault, password, s);
-  } else {
-    // Vault sealed before address binding: prove the stored key once, then reseal.
-    master = await open(s.vault, password);
-    const tree0 = loadKeyTree(master, 0, HEIGHT, await keygen(master, 0));
-    const ok = same(bytesToHex(tree0.root), s.initialRoot) && same(bytesToHex(tree0.pkSeed), s.initialPkSeed);
-    tree0.skSeed.fill(0);
-    if (!ok) throw tampered();
-    save({ ...s, vault: await seal(master, password, s) });
-  }
-  const legacy = localStorage.getItem(LEGACY_LEAF);
-  if (legacy) {
-    const l = JSON.parse(legacy) as { epoch: number; next: number };
-    await withSigner(() => raiseFloor(s.address, l.epoch, l.next));
-    localStorage.removeItem(LEGACY_LEAF);
-  }
-  return { address: s.address, epoch: s.epoch, tree: loadKeyTree(master, s.epoch, HEIGHT, unb64(s.leaves)), master };
+  const master = await open(s.vault, password, s);
+  return { address: s.address, epoch: s.epoch, tree: loadKeyTree(master, keyId(s.epoch), unb64(s.leaves)), master };
 }
 
 const tampered = () => new Error('Wallet data in this browser was modified. Restore from your recovery phrase.');
@@ -327,7 +299,7 @@ export async function sync(session: Session): Promise<Session> {
   if (!same(state.pkSeed!, bytesToHex(session.tree.pkSeed))) {
     const epoch = findEpoch(session.master, state.pkSeed!);
     const leaves = await keygen(session.master, epoch);
-    const tree = loadKeyTree(session.master, epoch, HEIGHT, leaves);
+    const tree = loadKeyTree(session.master, keyId(epoch), leaves);
     if (!same(bytesToHex(tree.root), state.root!)) throw new Error('On chain key does not match this wallet');
     save({ ...load()!, epoch, leaves: b64(leaves) });
     session.tree.skSeed.fill(0);
@@ -377,7 +349,7 @@ async function toQuantaAccount(session: Session, rotation: boolean): Promise<Sma
         factoryData: encodeFunctionData({
           abi: factoryAbi,
           functionName: 'createAccount',
-          args: [s.initialRoot, s.initialPkSeed, HEIGHT, 0n],
+          args: [s.initialRoot, s.initialPkSeed, HEIGHT],
         }),
       };
     },
@@ -544,7 +516,7 @@ export async function rotate(session: Session): Promise<Session> {
   // Never reuse an epoch: its one time keys may already have signed something.
   const epoch = Math.max(session.epoch, ...(await knownEpochs(session.address))) + 1;
   const leaves = await keygen(session.master, epoch);
-  const tree = loadKeyTree(session.master, epoch, HEIGHT, leaves);
+  const tree = loadKeyTree(session.master, keyId(epoch), leaves);
   const call = {
     to: session.address,
     data: encodeFunctionData({

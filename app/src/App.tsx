@@ -2,20 +2,29 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNo
 import { formatEther, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
+import { formatCode } from './pairing.ts';
 
 const EXPLORER = 'https://apescan.io';
 const IDLE_LOCK_MS = 15 * 60_000;
 
-type View = 'welcome' | 'create' | 'restore' | 'unlock' | 'home';
+type View = 'loading' | 'welcome' | 'create' | 'restore' | 'link' | 'unlock' | 'home';
 
 export default function App() {
-  const [view, setView] = useState<View>(W.hasWallet() ? 'unlock' : 'welcome');
+  const [view, setView] = useState<View>('loading');
   const [session, setSession] = useState<W.Session | null>(null);
+  const [status, setStatus] = useState<W.Status | null>(null);
   const [syncError, setSyncError] = useState('');
+
+  useEffect(() => {
+    W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
+    W.persistStorage();
+  }, []);
 
   const enter = useCallback(async (s: W.Session) => {
     try {
-      s = await W.sync(s);
+      const r = await W.sync(s);
+      s = r.session;
+      setStatus(r.status);
       setSyncError('');
     } catch (e) {
       setSyncError((e as Error).message);
@@ -38,6 +47,8 @@ export default function App() {
     return () => (clearTimeout(t), events.forEach((e) => window.removeEventListener(e, reset)));
   }, [session, lock]);
 
+  const back = () => W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
+
   return (
     <div className="shell">
       <header className="top">
@@ -52,12 +63,20 @@ export default function App() {
         )}
       </header>
       <main>
-        {view === 'welcome' && <Welcome onCreate={() => setView('create')} onRestore={() => setView('restore')} />}
-        {view === 'create' && <Create onDone={enter} onBack={() => setView('welcome')} />}
-        {view === 'restore' && <Restore onDone={enter} onBack={() => setView(W.hasWallet() ? 'unlock' : 'welcome')} />}
-        {view === 'unlock' && <Unlock onDone={enter} onRestore={() => setView('restore')} />}
+        {view === 'loading' && <p className="muted">Loading</p>}
+        {view === 'welcome' && <Welcome go={setView} />}
+        {view === 'create' && <Create onDone={enter} onBack={back} />}
+        {view === 'restore' && <Restore onDone={enter} onBack={back} />}
+        {view === 'link' && <LinkThisDevice onDone={enter} onBack={back} />}
+        {view === 'unlock' && <Unlock onDone={enter} go={setView} />}
         {view === 'home' && session && (
-          <Home session={session} setSession={setSession} syncError={syncError} onRetry={() => enter(session)} />
+          <Home
+            session={session}
+            status={status}
+            syncError={syncError}
+            setSession={setSession}
+            onResync={() => enter(session)}
+          />
         )}
       </main>
       <footer className="foot">
@@ -84,7 +103,7 @@ function Card({ title, children, aside }: { title?: string; children: ReactNode;
   );
 }
 
-function Welcome({ onCreate, onRestore }: { onCreate: () => void; onRestore: () => void }) {
+function Welcome({ go }: { go: (v: View) => void }) {
   return (
     <div className="hero">
       <img src={logo} alt="Quanta" width={96} height={96} />
@@ -94,9 +113,12 @@ function Welcome({ onCreate, onRestore }: { onCreate: () => void; onRestore: () 
         Shor's algorithm has nothing to attack.
       </p>
       <div className="stack">
-        <button onClick={onCreate}>Create a new wallet</button>
-        <button className="secondary" onClick={onRestore}>
-          I have a recovery phrase
+        <button onClick={() => go('create')}>Create a new wallet</button>
+        <button className="secondary" onClick={() => go('link')}>
+          Link to a wallet on another device
+        </button>
+        <button className="secondary" onClick={() => go('restore')}>
+          Restore with recovery phrase
         </button>
       </div>
     </div>
@@ -113,7 +135,7 @@ function Generating({ label }: { label: string }) {
           ))}
         </div>
         <p>{label}</p>
-        <p className="muted small">This runs entirely in your browser and takes a few seconds.</p>
+        <p className="muted small">This runs entirely on this device and takes a few seconds.</p>
       </div>
     </Card>
   );
@@ -138,9 +160,7 @@ function PasswordFields({ onSubmit, cta }: { onSubmit: (pw: string) => void; cta
         Confirm password
         <input type="password" autoComplete="new-password" value={pw2} onChange={(e) => setPw2(e.target.value)} />
       </label>
-      <p className="muted small">
-        Encrypts your keys on this device only. It cannot recover your wallet, your recovery phrase can.
-      </p>
+      <p className="muted small">Encrypts this device's key. It never leaves this device.</p>
       {err && <p className="error">{err}</p>}
       <button type="submit" disabled={!!err || pw.length < 10 || pw !== pw2}>
         {cta}
@@ -165,22 +185,22 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
   async function finish(pw: string) {
     setStep('busy');
     try {
-      onDone(await W.createWallet(words.join(' '), pw, false));
+      onDone(await W.createWallet(words.join(' '), pw));
     } catch (e) {
       setError((e as Error).message);
       setStep('password');
     }
   }
 
-  if (step === 'busy') return <Generating label="Generating 1,024 one time signing keys" />;
+  if (step === 'busy') return <Generating label="Generating your recovery key and this device's key" />;
 
   return (
     <Card title={step === 'show' ? 'Your recovery phrase' : step === 'check' ? 'Check your backup' : 'Set a password'}>
       {step === 'show' && (
         <>
           <p className="muted">
-            These 24 words are your wallet. Write them on paper in order and keep them offline. Anyone with them can
-            take your funds, and nobody can restore them for you.
+            These 24 words recover your wallet if you lose every device. Write them on paper in order and keep them
+            offline. After setup this app forgets them, so the paper is the only copy.
           </p>
           <ol className="words">
             {words.map((w, i) => (
@@ -240,27 +260,29 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
 
 function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: () => void }) {
   const [phrase, setPhrase] = useState('');
+  const [removeOthers, setRemoveOthers] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [replacing, setReplacing] = useState(false);
   const valid = W.isValidMnemonic(phrase);
-  const replacing = W.hasWallet();
+  useEffect(() => void W.hasWallet().then(setReplacing), []);
 
   async function finish(pw: string) {
     setBusy(true);
     setError('');
     try {
-      onDone(await W.createWallet(phrase, pw, true));
+      onDone(await W.restoreWallet(phrase, pw, removeOthers));
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
     }
   }
 
-  if (busy) return <Generating label="Rebuilding your keys and checking the chain" />;
+  if (busy) return <Generating label="Rebuilding your recovery key and checking the chain" />;
 
   return (
-    <Card title="Restore from recovery phrase">
-      {replacing && <p className="warn">This replaces the wallet stored in this browser.</p>}
+    <Card title="Restore with recovery phrase">
+      {replacing && <p className="warn">This replaces the wallet stored on this device.</p>}
       <label>
         Recovery phrase
         <textarea
@@ -273,9 +295,14 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
         />
       </label>
       {phrase && !valid && <p className="muted small">Not a valid 24 word phrase yet.</p>}
+      <label className="check">
+        <input type="checkbox" checked={removeOthers} onChange={(e) => setRemoveOthers(e.target.checked)} />
+        Remove all other devices from the account
+      </label>
       <div className="note">
-        <strong>Only restore if your old device is gone or wiped.</strong> Two devices signing with the same keys is
-        the one way this kind of wallet can be broken. After restoring, rotate your key from the home screen.
+        Use this when your devices are lost or stolen. To add a device you still have access to, use{' '}
+        <strong>Link to a wallet on another device</strong> instead. Restoring also replaces your recovery key, so
+        keep the same 24 words: they still work.
       </div>
       {error && <p className="error">{error}</p>}
       {valid ? (
@@ -289,7 +316,96 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
   );
 }
 
-function Unlock({ onDone, onRestore }: { onDone: (s: W.Session) => void; onRestore: () => void }) {
+/** New device side of linking. */
+function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: () => void }) {
+  const [step, setStep] = useState<'password' | 'busy' | 'code' | 'confirm'>('password');
+  const [pw, setPw] = useState('');
+  const [device, setDevice] = useState<W.NewDevice | null>(null);
+  const [code, setCode] = useState('');
+  const [offer, setOffer] = useState<W.LinkOffer | null>(null);
+  const [typed, setTyped] = useState('');
+  const [error, setError] = useState('');
+
+  async function start(password: string) {
+    setPw(password);
+    setStep('busy');
+    try {
+      const d = await W.newDevice();
+      setCode(await W.requestLink(d));
+      setDevice(d);
+      setStep('code');
+    } catch (e) {
+      setError((e as Error).message);
+      setStep('password');
+    }
+  }
+
+  useEffect(() => {
+    if (step !== 'code') return;
+    const t = setInterval(async () => {
+      const o = await W.pollLink(code).catch(() => null);
+      if (o) {
+        setOffer(o);
+        setStep('confirm');
+      }
+    }, 3000);
+    return () => clearInterval(t);
+  }, [step, code]);
+
+  async function confirm(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    try {
+      onDone(await W.finishLink(device!, offer!, typed, pw));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  if (step === 'busy') return <Generating label="Generating this device's key" />;
+  return (
+    <Card title="Link this device">
+      {step === 'password' && (
+        <>
+          <p className="muted">
+            This device gets its own key. Your other device approves it, and your recovery phrase never has to be typed
+            here.
+          </p>
+          {error && <p className="error">{error}</p>}
+          <PasswordFields onSubmit={start} cta="Continue" />
+          <button className="link" onClick={onBack}>
+            Back
+          </button>
+        </>
+      )}
+      {step === 'code' && (
+        <>
+          <p className="muted">On a device that already has your wallet, open Devices, choose Link a device and enter:</p>
+          <p className="code">{formatCode(code)}</p>
+          <p className="muted small">Waiting for approval. Keep this screen open; the code expires in 15 minutes.</p>
+        </>
+      )}
+      {step === 'confirm' && offer && (
+        <form onSubmit={confirm}>
+          <p className="muted">
+            Approved for account <code>{offer.address}</code>. Your other device now shows a 6 character code. Type it
+            here to finish.
+          </p>
+          <label>
+            Confirmation code
+            <input autoComplete="off" spellCheck={false} value={typed} onChange={(e) => setTyped(e.target.value)} autoFocus />
+          </label>
+          {error && <p className="error">{error}</p>}
+          <button type="submit" disabled={typed.replace(/[\s-]/g, '').length !== 6}>
+            Finish linking
+          </button>
+        </form>
+      )}
+    </Card>
+  );
+}
+
+function Unlock({ onDone, go }: { onDone: (s: W.Session) => void; go: (v: View) => void }) {
   const [pw, setPw] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -318,7 +434,7 @@ function Unlock({ onDone, onRestore }: { onDone: (s: W.Session) => void; onResto
           {busy ? 'Unlocking' : 'Unlock'}
         </button>
       </form>
-      <button className="link" onClick={onRestore}>
+      <button className="link" onClick={() => go('restore')}>
         Forgot password? Restore with your recovery phrase
       </button>
     </Card>
@@ -331,55 +447,49 @@ const fmt = (wei: bigint) => {
   const frac = d.slice(0, 4).replace(/0+$/, '');
   return Number(i).toLocaleString() + (frac ? '.' + frac : '');
 };
+const LABEL: Record<W.Activity['kind'], string> = {
+  send: 'Sent',
+  rotate: 'Key rotation',
+  setup: 'Device setup',
+  link: 'Linked a device',
+  remove: 'Removed a device',
+};
 
-function Home({
-  session,
-  setSession,
-  syncError,
-  onRetry,
-}: {
+function Home(props: {
   session: W.Session;
-  setSession: (s: W.Session) => void;
+  status: W.Status | null;
   syncError: string;
-  onRetry: () => void;
+  setSession: (s: W.Session) => void;
+  onResync: () => void;
 }) {
+  const { session, status, syncError } = props;
   const [bal, setBal] = useState<bigint | null>(null);
-  const [deployed, setDeployed] = useState<boolean | null>(null);
-  const [acts, setActs] = useState(W.activity());
+  const [acts, setActs] = useState<W.Activity[]>([]);
+  const [devs, setDevs] = useState<W.Device[]>([]);
   const [copied, setCopied] = useState(false);
-  const [busy, setBusy] = useState<'' | 'send' | 'rotate'>('');
+  const [busy, setBusy] = useState('');
   const [left, setLeft] = useState<number | null>(null);
-  const sendable = left !== null && left > W.RESERVE;
+  const active = status === 'active' && !syncError;
 
   const refresh = useCallback(async () => {
-    const [b, code] = await Promise.all([
-      W.balance(session.address),
-      W.publicClient.getCode({ address: session.address }),
-    ]).catch(() => [null, null] as const);
+    const [b, d] = await Promise.all([W.balance(session.address), W.devices(session.address)]).catch(() => [null, null] as const);
     if (b !== null) setBal(b);
-    if (code !== null) setDeployed(!!code && code !== '0x');
-    await W.reconcile(session.address).catch(() => {});
-    setActs(W.activity());
+    if (d !== null) setDevs(d);
+    await W.reconcile(session).catch(() => {});
+    setActs(await W.activity());
     setLeft(await W.remaining(session));
   }, [session]);
 
   useEffect(() => {
-    refresh();
+    void refresh(); // first poll now, then every 8 seconds
     const t = setInterval(refresh, 8000);
     return () => clearInterval(t);
   }, [refresh]);
 
-  async function copy() {
-    await navigator.clipboard.writeText(session.address);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  }
-
-  async function doRotate() {
-    if (!confirm('Generate a fresh key tree and switch your account to it? This costs a small network fee.')) return;
-    setBusy('rotate');
+  async function run(label: string, fn: () => Promise<void>) {
+    setBusy(label);
     try {
-      setSession(await W.rotate(session));
+      await fn();
     } catch (e) {
       alert((e as Error).message);
     } finally {
@@ -388,16 +498,29 @@ function Home({
     }
   }
 
+  async function copy() {
+    await navigator.clipboard.writeText(session.address);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+
   return (
     <div className="home">
       {syncError && (
         <div className="note">
           <strong>Could not verify your account.</strong> {syncError} Sending is paused until this clears.{' '}
-          <button className="link" onClick={onRetry}>
+          <button className="link" onClick={props.onResync}>
             Try again
           </button>
         </div>
       )}
+      {status === 'removed' && !syncError && (
+        <div className="note">
+          <strong>This device is no longer on the account.</strong> It was removed, or setup never finished. Link it again
+          from another device, or restore with your recovery phrase.
+        </div>
+      )}
+
       <Card>
         <p className="muted small">Balance</p>
         <p className="balance">
@@ -407,40 +530,78 @@ function Home({
           <code>{session.address}</code>
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
-        {deployed === false && (
+      </Card>
+
+      {status === 'setup' && session.setup && (
+        <Card title={session.setup.rotateTo ? 'Finish restoring' : 'Activate this device'}>
           <p className="muted small">
-            Send APE to this address to get started. Your first transaction also activates the account on chain, which
-            costs a one time fee of roughly 0.2 APE.
+            {session.setup.rotateTo
+              ? `One transaction signed with your recovery phrase registers this device, replaces the recovery key${
+                  session.setup.removeOthers ? ' and removes every other device' : ''
+                }.`
+              : 'Send APE to the address above, then activate. One transaction deploys your account and registers this device. A new account costs roughly 0.2 APE in fees.'}{' '}
+            After that this app forgets your recovery phrase.
           </p>
-        )}
-      </Card>
+          <button
+            disabled={!!busy || !bal}
+            onClick={() =>
+              run('setup', async () => {
+                props.setSession(await W.finishSetup(session));
+                props.onResync();
+              })
+            }
+          >
+            {busy === 'setup' ? 'Activating' : session.setup.rotateTo ? 'Finish restore' : 'Activate'}
+          </button>
+        </Card>
+      )}
 
-      <SendCard
-        session={session}
-        balance={bal}
-        disabled={busy !== '' || !sendable || !!syncError}
-        onBusy={(b) => setBusy(b ? 'send' : '')}
-        onDone={refresh}
-      />
+      {active && (
+        <SendCard
+          session={session}
+          balance={bal}
+          disabled={!!busy || left === null || left <= W.RESERVE}
+          onBusy={(b) => setBusy(b ? 'send' : '')}
+          onDone={refresh}
+        />
+      )}
 
-      <Card
-        title="Key health"
-        aside={left !== null && <span className={`pill ${left < W.ROTATE_BELOW ? 'bad' : 'ok'}`}>{left} left</span>}
-      >
-        <div className="meter">
-          <div style={{ width: `${((left ?? 0) / (1 << W.HEIGHT)) * 100}%` }} />
-        </div>
-        <p className="muted small">
-          Each transaction uses one single use key. Key set #{session.epoch + 1} has {left ?? '…'} of {1 << W.HEIGHT}{' '}
-          remaining. The last {W.RESERVE} are kept for rotation.
-          {left !== null && left < W.ROTATE_BELOW
-            ? ' Rotate now, before it runs out.'
-            : ' Rotate any time, and always after a restore.'}
-        </p>
-        <button className="secondary" disabled={busy !== '' || !deployed || !left || !!syncError} onClick={doRotate}>
-          {busy === 'rotate' ? 'Rotating' : 'Rotate key'}
-        </button>
-      </Card>
+      {active && (
+        <DevicesCard
+          session={session}
+          devices={devs}
+          busy={busy}
+          onRemove={(slot) => run('remove', () => W.removeDevice(session, slot))}
+          onBusy={(b) => setBusy(b ? 'link' : '')}
+          onDone={refresh}
+        />
+      )}
+
+      {active && (
+        <Card
+          title="Key health"
+          aside={left !== null && <span className={`pill ${left < W.ROTATE_BELOW ? 'bad' : 'ok'}`}>{left} left</span>}
+        >
+          <div className="meter">
+            <div style={{ width: `${((left ?? 0) / (1 << W.HEIGHT)) * 100}%` }} />
+          </div>
+          <p className="muted small">
+            Each transaction uses one single use key. This device's key set #{session.epoch + 1} has {left ?? '…'} of{' '}
+            {1 << W.HEIGHT} remaining. The last {W.RESERVE} are kept for rotation.
+            {left !== null && left < W.ROTATE_BELOW ? ' Rotate now, before it runs out.' : ''}
+          </p>
+          <button
+            className="secondary"
+            disabled={!!busy || !left}
+            onClick={() =>
+              confirm('Generate a fresh key set for this device? This costs a small network fee.') &&
+              run('rotate', async () => props.setSession(await W.rotate(session)))
+            }
+          >
+            {busy === 'rotate' ? 'Rotating' : 'Rotate key'}
+          </button>
+        </Card>
+      )}
 
       <Card title="Activity">
         {acts.length === 0 ? (
@@ -450,7 +611,7 @@ function Home({
             {acts.map((a) => (
               <li key={a.userOpHash}>
                 <div>
-                  <strong>{a.kind === 'rotate' ? 'Key rotation' : `Sent ${fmt(BigInt(a.value ?? 0))} APE`}</strong>
+                  <strong>{a.kind === 'send' ? `Sent ${fmt(BigInt(a.value ?? 0))} APE` : LABEL[a.kind]}</strong>
                   <span className="muted small">
                     {a.to ? `to ${short(a.to)} · ` : ''}
                     {new Date(a.time).toLocaleString()}
@@ -461,9 +622,7 @@ function Home({
                     {a.status === 'success' ? 'Confirmed' : 'Failed'}
                   </a>
                 ) : (
-                  <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>
-                    {a.status === 'failed' ? 'Replaced' : 'Pending'}
-                  </span>
+                  <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>{a.status === 'failed' ? 'Replaced' : 'Pending'}</span>
                 )}
               </li>
             ))}
@@ -471,6 +630,91 @@ function Home({
         )}
       </Card>
     </div>
+  );
+}
+
+function DevicesCard(props: {
+  session: W.Session;
+  devices: W.Device[];
+  busy: string;
+  onRemove: (slot: number) => void;
+  onBusy: (b: boolean) => void;
+  onDone: () => void;
+}) {
+  const [code, setCode] = useState('');
+  const [linking, setLinking] = useState(false);
+  const [confirmCode, setConfirmCode] = useState('');
+  const [error, setError] = useState('');
+
+  async function link(e: FormEvent) {
+    e.preventDefault();
+    setLinking(true);
+    setError('');
+    props.onBusy(true);
+    try {
+      setConfirmCode(await W.linkDevice(props.session, code));
+      setCode('');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLinking(false);
+      props.onBusy(false);
+      props.onDone();
+    }
+  }
+
+  return (
+    <Card title="Devices">
+      <ul className="acts">
+        {props.devices.map((d) => (
+          <li key={d.slot}>
+            <div>
+              <strong>
+                {d.slot === 0 ? 'Recovery phrase' : d.slot === props.session.slot ? 'This device' : `Device ${d.slot}`}
+              </strong>
+              <span className="muted small">
+                {d.slot === 0 ? 'Only for restoring, kept on paper' : `${d.nextLeaf} signatures used`}
+              </span>
+            </div>
+            {d.slot !== 0 && d.slot !== props.session.slot && (
+              <button
+                className="ghost"
+                disabled={!!props.busy}
+                onClick={() => confirm(`Remove device ${d.slot}? It will no longer be able to sign.`) && props.onRemove(d.slot)}
+              >
+                Remove
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {confirmCode ? (
+        <div className="note">
+          <strong>Device approved.</strong> Type this code on the new device to finish:
+          <p className="code">{confirmCode}</p>
+          <button className="link" onClick={() => setConfirmCode('')}>
+            Done
+          </button>
+        </div>
+      ) : (
+        <form onSubmit={link}>
+          <label>
+            Link a device
+            <input
+              placeholder="Code shown on the new device"
+              autoComplete="off"
+              spellCheck={false}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+            />
+          </label>
+          {error && <p className="error">{error}</p>}
+          <button type="submit" className="secondary" disabled={linking || !!props.busy || code.replace(/[\s-]/g, '').length !== 12}>
+            {linking ? 'Approving' : 'Approve device'}
+          </button>
+        </form>
+      )}
+    </Card>
   );
 }
 

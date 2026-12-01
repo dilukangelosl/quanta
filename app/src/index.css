@@ -482,3 +482,14 @@ button.address span {
     opacity: 0.6;
   }
 }
+
+.code {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 1.6rem;
+  letter-spacing: 0.08em;
+  text-align: center;
+  color: var(--accent);
+  margin: 14px 0;
+  user-select: all;
+}
+

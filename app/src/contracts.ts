@@ -3,11 +3,11 @@ import { entryPoint07Address } from 'viem/account-abstraction';
 import { ACCOUNT_INIT_CODE } from './accountInitCode.ts';
 
 /** QuantaFactory on ApeChain, deployed by script/Deploy.s.sol. */
-export const FACTORY = '0xF573220D418612B14fF2008C26c4f391EfE93B7d' as const;
+export const FACTORY = '0xfFf139c0686507b29070c40629B8b4811E839096' as const;
 /** QuantaRescue: funds a deposit and runs one operation atomically (recovery resets). */
-export const RESCUE = '0x204E976B96a90a5C04035612eB03fac72815Cb14' as const;
+export const RESCUE = '0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673' as const;
 /** keccak256 of the runtime code of every account this factory deploys. */
-export const ACCOUNT_CODEHASH = '0x92075e5651d81e3cece095a835f21aa82a9b2b6fba5ced0d2166413b673649a2' as const;
+export const ACCOUNT_CODEHASH = '0x697df1443849c36aeef5a9fe2be0bd40c0e9a7d5599b955996c5b3a8bf24a17f' as const;
 
 export const factoryAbi = parseAbi([
   'function createAccount(bytes32 root, bytes32 pkSeed, uint8 height) returns (address)',

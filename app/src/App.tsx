@@ -19,6 +19,9 @@ export default function App() {
   useEffect(() => {
     W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
     W.persistStorage().then(setPersistent);
+    const closed = () => void W.markClosed();
+    window.addEventListener('pagehide', closed);
+    return () => window.removeEventListener('pagehide', closed);
   }, []);
 
   const enter = useCallback(async (s: W.Session) => {
@@ -187,12 +190,14 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
   const [saved, setSaved] = useState(false);
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [error, setError] = useState('');
+  const [expected, setExpected] = useState<string | null>(null);
+  useEffect(() => void W.walletId().then(setExpected), []);
   const correct = quiz.every((i) => answers[i]?.trim().toLowerCase() === words[i]);
 
   async function finish(pw: string) {
     setStep('busy');
     try {
-      onDone(await W.createWallet(words.join(' '), pw));
+      onDone(await W.createWallet(words.join(' '), pw, expected));
     } catch (e) {
       setError((e as Error).message);
       setStep('password');
@@ -269,15 +274,16 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
   const [phrase, setPhrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [replacing, setReplacing] = useState(false);
+  const [expected, setExpected] = useState<string | null>(null);
+  const replacing = expected !== null;
   const valid = W.isValidMnemonic(phrase);
-  useEffect(() => void W.hasWallet().then(setReplacing), []);
+  useEffect(() => void W.walletId().then(setExpected), []);
 
   async function finish(pw: string) {
     setBusy(true);
     setError('');
     try {
-      onDone(await W.restoreWallet(phrase, pw));
+      onDone(await W.restoreWallet(phrase, pw, expected));
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -323,7 +329,9 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   const [step, setStep] = useState<'password' | 'busy' | 'code' | 'confirm'>('password');
   const [pw, setPw] = useState('');
   const [device, setDevice] = useState<W.NewDevice | null>(null);
-  const [link, setLink] = useState<{ code: string; commitment: string; secret: string } | null>(null);
+  const [link, setLink] = useState<{ code: string; id: string; secret: string } | null>(null);
+  const [expected, setExpected] = useState<string | null>(null);
+  useEffect(() => void W.walletId().then(setExpected), []);
   const [typed, setTyped] = useState('');
   const [error, setError] = useState('');
 
@@ -344,7 +352,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   useEffect(() => {
     if (step !== 'code' || !link) return;
     const t = setInterval(async () => {
-      const offers = await W.pollLink(link.commitment).catch(() => []);
+      const offers = await W.pollLink(link.id).catch(() => []);
       if (offers.length) setStep('confirm');
     }, 3000);
     return () => clearInterval(t);
@@ -354,8 +362,8 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     e.preventDefault();
     setError('');
     try {
-      const offers = await W.pollLink(link!.commitment);
-      onDone(await W.finishLink(device!, link!.secret, offers, typed, pw));
+      const offers = await W.pollLink(link!.id);
+      onDone(await W.finishLink(device!, link!.secret, offers, typed, pw, expected));
     } catch (err) {
       setError((err as Error).message);
     }
@@ -389,13 +397,13 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       )}
       {step === 'confirm' && (
         <form onSubmit={confirm}>
-          <p className="muted">Your other device now shows a 6 character code. Type it here to finish.</p>
+          <p className="muted">Your other device now shows an 8 character code. Type it here to finish.</p>
           <label>
             Confirmation code
             <input autoComplete="off" spellCheck={false} value={typed} onChange={(e) => setTyped(e.target.value)} autoFocus />
           </label>
           {error && <p className="error">{error}</p>}
-          <button type="submit" disabled={typed.replace(/[\s-]/g, '').length !== 6}>
+          <button type="submit" disabled={typed.replace(/[\s-]/g, '').length !== 8}>
             Finish linking
           </button>
         </form>
@@ -528,6 +536,12 @@ function Home(props: {
           remove it under Devices now.
         </div>
       )}
+      {status === 'superseded' && !syncError && (
+        <div className="note">
+          <strong>Another restore of this wallet finished first.</strong> This device was not registered. Restore again
+          here with your recovery phrase, or link this device from the one that finished.
+        </div>
+      )}
       {status === 'removed' && !syncError && (
         <div className="note">
           <strong>This device is no longer on the account.</strong> It was removed, or setup never finished. Link it again
@@ -557,7 +571,7 @@ function Home(props: {
             After that this app forgets your recovery phrase.
           </p>
           <button
-            disabled={!!busy || !bal}
+            disabled={!!busy || (!bal && !session.setup.restore)}
             onClick={() =>
               run('setup', async () => {
                 props.setSession(await W.finishSetup(session));

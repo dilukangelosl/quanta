@@ -130,10 +130,14 @@ export default {
     }
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
 
-    const who = client(req);
-    if (!who) return reply(400, { error: 'no client address' });
-    if (!(await env.LIMITER.limit({ key: who })).success) return reply(429, { error: 'rate limited' });
-
+    // Turn away what can not be the wallet before it counts against the
+    // caller's rate limit, so another website open in the same browser can
+    // not use it up: only GET and JSON POST, and nothing a page loads as an
+    // image, frame, script or form.
+    if (req.method !== 'GET' && req.method !== 'POST') return reply(405, { error: 'method not allowed' });
+    // The wallet always sends this header; a cross site page can only add it
+    // through a CORS preflight, which is refused above (OPTIONS is not allowed).
+    if (req.headers.get('x-quanta') !== '1') return reply(403, { error: 'forbidden' });
     if (req.method === 'POST') {
       // A JSON content type forces a CORS preflight, which this API never
       // answers, so other websites can not drive it from visitors' browsers.
@@ -143,6 +147,10 @@ export default {
       const len = Number(req.headers.get('content-length') ?? NaN);
       if (Number.isFinite(len) && len > MAX_BODY) return reply(413, { error: 'too large' });
     }
+
+    const who = client(req);
+    if (!who) return reply(400, { error: 'no client address' });
+    if (!(await env.LIMITER.limit({ key: who })).success) return reply(429, { error: 'rate limited' });
     const headers = new Headers(req.headers);
     headers.set('x-quanta-client', who);
     const forwarded = new Request(req, { headers });

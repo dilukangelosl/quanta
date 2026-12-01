@@ -93,7 +93,9 @@ function seeds(master: Uint8Array, { chainId, factory, epoch, height }: KeyId) {
 
 /** Public seed of a key tree. One hash, so wallets can find the active epoch cheaply. */
 export function publicSeed(master: Uint8Array, id: KeyId): Uint8Array {
-  return seeds(master, id).pkSeed;
+  const s = seeds(master, id);
+  s.skSeed.fill(0);
+  return s.pkSeed;
 }
 
 function buildTree(skSeed: Uint8Array, pkSeed: Uint8Array, height: number, leaves: Uint8Array[]): KeyTree {

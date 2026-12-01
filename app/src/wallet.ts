@@ -1161,7 +1161,8 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
   // Every signature spends a leaf, even one the relayer then refuses, so wait
   // out the relayer's lock on this account before signing anything.
-  for (let i = 0; ; i++) {
+  // Paying from another wallet never touches the relayer, so its lock does not apply.
+  for (let i = 0; !outsideFunds; i++) {
     const busy = await bundler.request({ method: 'quanta_busy', params: [session.address, signer === 'recovery' ? 0 : session.slot] } as never).catch(() => false);
     if (!busy) break;
     if (i >= 20) throw new Error('Wait for your previous transaction to confirm.');
@@ -1178,7 +1179,13 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     }
   }
   const account = await toQuantaAccount(session, signer);
-  const op = (await bundler.prepareUserOperation({ account, calls }).catch((e) => {
+  // Paying from another wallet: fixed limits instead of the relayer's
+  // estimate. Unused gas stays in the account's deposit or goes back to the
+  // paying wallet as the bundle's beneficiary.
+  const gas = outsideFunds
+    ? { verificationGasLimit: (await deployedAgreed(session.address)) ? 350_000n : 2_400_000n, callGasLimit: callGas ?? 400_000n, preVerificationGas: 200_000n }
+    : {};
+  const op = (await bundler.prepareUserOperation({ account, calls, ...gas }).catch((e) => {
     throw friendly(e);
   })) as UserOperation<'0.7'>;
   if (callGas) op.callGasLimit = callGas;
@@ -1208,10 +1215,16 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     // Passing: wait for fees to fall rather than move to a reset a thief can race.
     if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new Error('Network fees are too high for the free recovery reset right now. Try again later.');
   } else if (!outsideFunds) {
-    const [balance, deposit] = await Promise.all([
-      publicClient.getBalance({ address: session.address }),
-      publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [session.address] }),
-    ]);
+    // The higher figure from either provider: a lying one can then only make
+    // the amount we ask for smaller (the operation fails), never larger.
+    const read = (c: typeof publicClient) =>
+      Promise.all([
+        c.getBalance({ address: session.address }),
+        c.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [session.address] }),
+      ]);
+    const [[b1, d1], [b2, d2]] = await Promise.all([read(publicClient), read(crossCheck)]);
+    const balance = b1 > b2 ? b1 : b2;
+    const deposit = d1 > d2 ? d1 : d2;
     // The deposit can pay the fee but not the amount sent.
     const value = calls.reduce((t, c) => t + (c.value ?? 0n), 0n);
     const need = value + (maxFee > deposit ? maxFee - deposit : 0n);
@@ -1267,7 +1280,14 @@ async function refuseSurprise(nonce: bigint) {
 }
 
 /** Sends a signed operation some other way than the relayer; returns its userOpHash. */
-type Sender = (op: UserOperation<'0.7'>) => Promise<Hex>;
+type Sender = ((op: UserOperation<'0.7'>) => Promise<Hex>) & { funds?: (op: UserOperation<'0.7'>) => Promise<void> };
+/** A wallet refusal anywhere in the error chain (viem wraps it), or a send stopped for being on the wrong chain. */
+const rejected = (e: unknown) => {
+  for (let x = e as { code?: number; name?: string; cause?: unknown } | undefined; x; x = x.cause as typeof x) {
+    if (x.code === 4001 || x.name === 'UserRejectedRequestError' || x.name === 'ChainMismatchError') return true;
+  }
+  return false;
+};
 
 async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>, send?: Sender) {
   const userOpHash = getUserOperationHash({
@@ -1281,6 +1301,8 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
   const a: Activity = { ...entry, userOpHash, nonce: op.nonce.toString(), time: Date.now(), status: 'pending' };
   await reconcile({ address: op.sender } as Session).catch(() => {});
   const agreed = await agreedNonce(op.sender, op.nonce);
+  // Before a leaf is spent: the paying wallet must hold enough.
+  await send?.funds?.(op);
   await withSigner(async () => {
     // Again under the lock: a refused operation may have landed while the
     // review was open.
@@ -1323,7 +1345,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
   const returned = await sending
     .catch(async (e) => {
       // The user turned the transaction down in their other wallet: not sent.
-      if (send && (e as { code?: number; cause?: { code?: number } }).code === 4001) {
+      if (send && rejected(e)) {
         await record({ ...a, status: 'refused' });
         throw Object.assign(new Error('The transaction was rejected in your other wallet.'), { notSent: true });
       }
@@ -1368,12 +1390,21 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
  * can not sweep funds that are never left in the account, and this needs
  * neither the relayer nor its sponsorship budget.
  */
-function rescueSender(eth: EIP1193Provider): Sender {
-  return async (op) => {
-    const wc = createWalletClient({ chain: apeChain, transport: custom(eth) });
-    const [from] = await wc.requestAddresses();
-    await wc.switchChain({ id: apeChain.id }).catch(() => {});
-    const required = (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
+async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
+  // Connect and switch to ApeChain before anything is signed, so turning the
+  // wallet down here costs no recovery leaf.
+  const wc = createWalletClient({ chain: apeChain, transport: custom(eth) });
+  let from: Address;
+  try {
+    [from] = await wc.requestAddresses();
+    if ((await wc.getChainId()) !== apeChain.id) await wc.switchChain({ id: apeChain.id }).catch(() => wc.addChain({ chain: apeChain }));
+  } catch {
+    throw new Error('Your other wallet did not connect. Nothing was signed.');
+  }
+  if (!from || (await wc.getChainId()) !== apeChain.id) throw new Error('Switch your other wallet to ApeChain, then try again. Nothing was signed.');
+  const requiredOf = (op: UserOperation<'0.7'>) => (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
+  const sender: Sender = async (op) => {
+    const required = requiredOf(op);
     await wc.writeContract({
       account: from,
       chain: apeChain,
@@ -1385,6 +1416,11 @@ function rescueSender(eth: EIP1193Provider): Sender {
     });
     return getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
   };
+  sender.funds = async (op) => {
+    const have = await publicClient.getBalance({ address: from });
+    if (have < requiredOf(op)) throw new Error(`Your other wallet needs ${formatEther(requiredOf(op) - have)} more APE for this step. Nothing was signed.`);
+  };
+  return sender;
 }
 
 export async function finishSetup(session: Session, password: string, eth?: EIP1193Provider): Promise<Session> {
@@ -1392,10 +1428,11 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
   // The phrase is decrypted only for these signatures and wiped right after.
   const s = await load();
   if (!s?.setup) return session;
+  const send = eth ? await rescueSender(eth) : undefined;
   const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
   const tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
   try {
-    return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, eth ? rescueSender(eth) : undefined);
+    return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, send);
   } finally {
     master.fill(0);
     tree.skSeed.fill(0);

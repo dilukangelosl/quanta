@@ -42,7 +42,7 @@ import {
 import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyId, type KeyTree } from '@quanta/sdk';
-import { FACTORY, PAYMASTER, accountAbi, accountAddress, factoryAbi } from './contracts.ts';
+import { FACTORY, PAYMASTER, PAYMASTER_INTERVAL_S, PAYMASTER_MAX_FEE, accountAbi, accountAddress, factoryAbi, paymasterAbi } from './contracts.ts';
 import { confirmCode, fingerprint, keyMac, linkCode, mailboxId, newNonce, newSecret, normalizeCode, parseLinkCode, type DeviceKey } from './pairing.ts';
 
 export const HEIGHT = 10; // 1024 signatures per device key tree
@@ -56,7 +56,7 @@ const SEND_LIMIT = (1 << HEIGHT) - RESERVE;
 // A restore signs with the recovery tree at a uniformly random leaf above
 // nextLeaf + margin. The margin covers operations still in flight from
 // before; the randomness makes two uncoordinated restores pick different
-// leaves (about 1 in 1,350 for a pair at height 12, two signatures each).
+// leaves (about 1 in 340 for a pair within the 1,024 leaf window, two signatures each).
 // The last step of a restore rotates the recovery key away.
 const RESTORE_MARGIN = 32;
 // A restore picks its first leaf from a window of this size above the
@@ -383,12 +383,20 @@ async function devicesAgreed(address: Address) {
 const readKey = (address: Address, slot: number, client = publicClient) =>
   client.readContract({ address, abi: accountAbi, functionName: 'keys', args: [BigInt(slot)] });
 
+/**
+ * Every key either provider reports. The new device warning is the main
+ * defence during the 24 hour delay, so one lying provider must not hide one.
+ */
 export async function devices(address: Address): Promise<Device[]> {
-  if (!(await isDeployed(address))) return [];
-  const all = await Promise.all(Array.from({ length: MAX_SLOTS }, (_, slot) => readKey(address, slot)));
-  return all
-    .map(([root, pkSeed, nextLeaf, , activeAfter], slot) => ({ slot, root, pkSeed, nextLeaf, activeAfter }))
-    .filter((d) => BigInt(d.root) !== 0n);
+  const read = async (client: typeof publicClient) => {
+    if (!(await deployedOn(client, address))) return [];
+    const all = await Promise.all(Array.from({ length: MAX_SLOTS }, (_, slot) => readKey(address, slot, client)));
+    return all
+      .map(([root, pkSeed, nextLeaf, , activeAfter], slot) => ({ slot, root, pkSeed, nextLeaf, activeAfter }))
+      .filter((d) => BigInt(d.root) !== 0n);
+  };
+  const [a, b] = await Promise.all([read(publicClient), read(crossCheck).catch(() => [] as Device[])]);
+  return [...a, ...b.filter((d) => !a.some((x) => x.slot === d.slot && same(x.root, d.root)))].sort((x, y) => x.slot - y.slot);
 }
 
 /** A random free device slot, or null. Random so concurrent links rarely collide. */
@@ -646,9 +654,11 @@ export async function unlock(password: string): Promise<Session> {
   await withSigner(async () => {
     const keys = (await tx('kv', 'readonly', (st) => st.getAllKeys())) as string[];
     let crashed = false;
+    // Every live tab holds a Web Lock named after its key; the browser drops
+    // it the moment the tab dies, so a key without its lock is a crash.
+    const held = new Set(((await navigator.locks.query()).held ?? []).map((l) => l.name));
     for (const k of keys.filter((k) => String(k).startsWith('tab:'))) {
-      // Background tabs get throttled, so only a long silence counts as a crash.
-      if (Date.now() - ((await kvGet<number>(k)) ?? 0) > HEARTBEAT_MS * 15) {
+      if (!held.has(`quanta-${k}`)) {
         crashed = true;
         await tx('kv', 'readwrite', (st) => st.delete(k));
       }
@@ -671,6 +681,7 @@ const HEARTBEAT_MS = 20_000;
 let beat: ReturnType<typeof setInterval> | undefined;
 /** Also called when a page comes back from the back/forward cache. */
 export function startHeartbeat() {
+  if (!beat) void navigator.locks.request(`quanta-${TAB}`, () => new Promise(() => {}));
   const pulse = () => kvSet(TAB, Date.now()).catch(() => {});
   void pulse();
   beat ??= setInterval(pulse, HEARTBEAT_MS);
@@ -924,7 +935,10 @@ function friendly(e: unknown): Error {
   if (text.includes('AA25')) return new Error('Another transaction from this device is in flight. Try again shortly.');
   if (/AA3\d|paymaster/i.test(text)) return new Error('PAYMASTER: the free recovery reset is not available right now.');
   if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
-  return e instanceof Error ? e : new Error(text);
+  if (/rate limited/.test(text)) return new Error('Too many requests. Wait a minute and try again.');
+  if (/used up for today/.test(text)) return new Error('PAYMASTER: the free recovery reset is used up for today.');
+  // Never show text from the relayer or an RPC: it could be crafted to mislead.
+  return new Error('The network could not take this transaction. Try again in a few minutes.');
 }
 
 /** A relayer answer that proves the operation was not broadcast. */
@@ -997,6 +1011,20 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     throw new Error('Your last transaction is still confirming. Check Activity, then try again.');
   }
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
+  // Every signature spends a leaf, even one the relayer then refuses, so wait
+  // out the relayer's lock on this account before signing anything.
+  for (let i = 0; ; i++) {
+    const busy = await bundler.request({ method: 'quanta_busy', params: [session.address] } as never).catch(() => false);
+    if (!busy) break;
+    if (i >= 20) throw new Error('Wait for your previous transaction to confirm.');
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  if (paidByPaymaster) {
+    const last = await publicClient.readContract({ address: PAYMASTER, abi: paymasterAbi, functionName: 'lastReset', args: [session.address] });
+    if (last !== 0n && Number(last) + PAYMASTER_INTERVAL_S > Date.now() / 1000) {
+      throw new Error('PAYMASTER: the free recovery reset was already used this month.');
+    }
+  }
   const account = await toQuantaAccount(session, signer);
   const op = (await bundler.prepareUserOperation({ account, calls }).catch((e) => {
     throw friendly(e);
@@ -1012,14 +1040,29 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   }
   // If the chain nonce skips past an operation of ours still pending in this
   // lane, a second provider has to confirm it before we sign a new one.
+  // Refused and unknown records count too: a relayer that claimed to refuse
+  // an operation may still have broadcast it.
   const lane = op.nonce >> 64n;
-  const skipped = (await activity()).some((a) => a.status === 'pending' && a.nonce !== undefined && BigInt(a.nonce) >> 64n === lane && BigInt(a.nonce) < op.nonce);
+  const skipped = (await activity()).some(
+    (a) => ['pending', 'refused', 'unknown'].includes(a.status) && a.nonce !== undefined && BigInt(a.nonce) >> 64n === lane && BigInt(a.nonce) < op.nonce,
+  );
   if (skipped) {
     const confirmed = await crossCheck.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [session.address, lane] });
     if (confirmed < op.nonce) throw new Error('Your last transaction is still confirming. Try again shortly.');
   }
   checkGas(op);
   const maxFee = (op.preVerificationGas + op.verificationGasLimit + op.callGasLimit) * op.maxFeePerGas;
+  // Refuse here, before a leaf is spent, what the EntryPoint would refuse later.
+  if (paidByPaymaster) {
+    if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new Error('PAYMASTER: network fees are too high for the free recovery reset.');
+  } else {
+    const [balance, deposit] = await Promise.all([
+      publicClient.getBalance({ address: session.address }),
+      publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [session.address] }),
+    ]);
+    const value = calls.reduce((t, c) => t + (c.value ?? 0n), 0n);
+    if (balance + deposit < maxFee + value) throw new Error('Not enough APE to cover the network fee.');
+  }
   return { account, op, maxFee };
 }
 
@@ -1110,17 +1153,7 @@ export async function finishSetup(session: Session): Promise<Session> {
       selfCall('rotateKey', [next.root, next.pkSeed, RECOVERY_HEIGHT]),
       selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT]),
     ];
-    // The relayer releases its per account lock once it sees the reset mined,
-    // which can trail our own confirmation by a few seconds.
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await submit(await prepare(session, calls, 'recovery', RESTORE_CALL_GAS), { kind: 'setup' });
-        break;
-      } catch (e) {
-        if (attempt >= 5 || !/previous transaction/.test((e as Error).message)) throw e;
-        await new Promise((r) => setTimeout(r, 4000));
-      }
-    }
+    await submit(await prepare(session, calls, 'recovery', RESTORE_CALL_GAS), { kind: 'setup' });
   } else {
     const slot = (await freeSlot(session.address)) ?? 1;
     await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT])], 'recovery'), { kind: 'setup' });

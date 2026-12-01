@@ -385,7 +385,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       try {
         const offers = await W.pollLink(link.id, device, link.secret);
         // Keep what we saw: the mailbox expires, our confirmation should not.
-        if (offers.length) setSeen(offers);
+        if (offers.length) setSeen((old) => [...old, ...offers.filter((o) => !old.some((x) => JSON.stringify(x) === JSON.stringify(o)))]);
         if (offers.length && step === 'code') setStep('confirm');
       } catch (e) {
         setError((e as Error).message);
@@ -467,15 +467,20 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       )}
       {step === 'confirm' && !offer && (
         <form onSubmit={confirm}>
-          <p className="muted">Your other device now shows an 8 character code. Type it here to finish.</p>
+          <p className="muted">Your other device now shows a 12 character code. Type it here to finish.</p>
           <label>
             Confirmation code
             <input autoComplete="off" spellCheck={false} value={typed} onChange={(e) => setTyped(e.target.value)} autoFocus />
           </label>
           {error && <p className="error">{error}</p>}
-          <button type="submit" disabled={typed.replace(/[\s-]/g, '').length !== 8}>
-            Finish linking
-          </button>
+          <div className="row">
+            <button type="button" className="secondary" onClick={onBack}>
+              Start over
+            </button>
+            <button type="submit" disabled={typed.replace(/[\s-]/g, '').length !== 12}>
+              Finish linking
+            </button>
+          </div>
         </form>
       )}
     </Card>
@@ -602,8 +607,9 @@ function Home(props: {
       {devs.some((d) => d.activeAfter * 1000 > now && d.slot !== session.slot) && (
         <div className="note">
           <strong>A new device was added to this account.</strong> It can sign from{' '}
-          {new Date(Math.max(...devs.map((d) => d.activeAfter)) * 1000).toLocaleString()}. If you did not approve it,
-          remove it under Devices now.
+          {new Date(Math.max(...devs.map((d) => d.activeAfter)) * 1000).toLocaleString()}. Keep it only if it is a device
+          you are holding and set up yourself. If a website, message or person gave you the code you approved, it is an
+          attack: remove it under Devices now.
         </div>
       )}
       {status === 'superseded' && !syncError && (
@@ -869,7 +875,7 @@ function DevicesCard(props: {
       ) : confirmCode ? (
         <div className="note">
           <strong>Device approved.</strong> Type this code on the new device to finish:
-          <p className="code">{confirmCode}</p>
+          <p className="code">{formatCode(confirmCode)}</p>
           The new device will then show this account address; check it matches:
           <p className="code small-code">{props.session.address}</p>
           <button className="link" onClick={() => setConfirmCode('')}>

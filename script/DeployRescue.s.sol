@@ -6,7 +6,7 @@ import {QuantaRescue, IEntryPoint} from "../src/QuantaRescue.sol";
 
 contract DeployRescue is Script {
     address constant ENTRY_POINT_V07 = 0x0000000071727De22E5E9d8BAf0edAc6f37da032;
-    bytes32 constant SALT = keccak256("quanta.rescue.v5.5");
+    bytes32 constant SALT = keccak256("quanta.rescue.v5.9");
 
     function run() external returns (QuantaRescue rescue) {
         vm.startBroadcast();

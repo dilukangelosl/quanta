@@ -433,7 +433,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         // day's budget, so throwaway accounts can not use up what established
         // ones rely on.
         const cap = (await established(op.sender)) ? full : full / 2n;
-        if (spent >= cap || spent + topUp > cap) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
+        // Admit while anything is left: the provisional charge is the most the
+        // operation can cost, well above what it usually does.
+        if (spent >= cap) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
         return spent;
       };
       await budget();

@@ -12,6 +12,7 @@
 // ponytail: one operation per transaction and an in memory receipt cache.
 // Batching and a persistent mempool are the upgrade path if volume grows.
 import {
+  parseEventLogs,
   BaseError,
   ContractFunctionRevertedError,
   createPublicClient,
@@ -313,7 +314,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     if (op.paymaster && !reset) throw new RpcError('the paymaster only pays for recovery resets');
     // The paymaster pays preVerificationGas in full; never let it be padded.
     if (op.paymaster && op.preVerificationGas > preVerificationGas(op) + 10_000n) throw new RpcError('preVerificationGas too high');
-    if (reset && ((await store.get<number>(`resetfail:${op.sender.toLowerCase()}`)) ?? 0) > Date.now()) {
+    // Paid and self paid resets pause separately, so making one kind revert
+    // (which takes moving the balance, or giving up every device) never
+    // blocks the other.
+    const resetKind = op.paymaster ? 'paid' : 'self';
+    if (reset && ((await store.get<number>(`resetfail:${resetKind}:${op.sender.toLowerCase()}`)) ?? 0) > Date.now()) {
       throw new RpcError('a recent recovery reset for this account failed; try again in an hour', NOT_SENT);
     }
     const key = op.sender.toLowerCase();
@@ -401,9 +406,10 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // seed, counter word) or, before deployment, the empty recovery slot, and
       // the lane's nonce, read at one block. Only the signing key itself (or
       // the recovery key) can change those, so nothing anyone else lands can
-      // break the condition. Deposits are not pinned: a third party can only
-      // raise them, and the account's own other lanes lowering one is the
-      // same accepted risk as moving its balance.
+      // break the condition. Deposits are not pinned: QuantaRescue works out
+      // the paymaster's shortfall on chain, so changes there do not matter,
+      // and the account's own other lanes lowering its deposit is the same
+      // accepted risk as moving its balance.
       const accountSlots = deployed ? [keyWord(slot, 0n), keyWord(slot, 1n), keyWord(slot, 2n)] : [keyWord(0n, 0n)];
       const pinNow = async () => {
         const blockNumber = await publicClient.getBlockNumber();
@@ -467,7 +473,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               const status = (e as { status?: number; cause?: { status?: number } }).status ?? (e as { cause?: { status?: number } }).cause?.status;
               if (
                 code === -32003 ||
-                (status !== undefined && status >= 400 && status < 500) ||
+                (status !== undefined && status >= 400 && status < 500 && status !== 408) ||
                 /condition not met|nonce too low|max fee per gas less than block base fee|intrinsic gas too low|exceeds the configured cap|tx fee/i.test(text)
               ) {
                 throw new RpcError('account state changed, try again', -32500);
@@ -500,6 +506,19 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         publicClient
           .waitForTransactionReceipt({ hash: txHash!, ...(timeout ? { timeout } : {}) })
           .then(async (r) => {
+            // Paid reset landed: charge what QuantaRescue really added, not the
+            // prediction, by comparing the paymaster's deposit across the block.
+            if (r.status === 'success' && op.paymaster) {
+              const at = (blockNumber: bigint) =>
+                publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address], blockNumber });
+              const deposited = parseEventLogs({ abi: entryPoint07Abi, eventName: 'Deposited', logs: r.logs }).find((l) => l.args.account.toLowerCase() === PAYMASTER.toLowerCase());
+              const added = deposited ? deposited.args.totalDeposit - (await at(r.blockNumber - 1n)) : 0n;
+              if (added !== (charged ?? 0n)) {
+                const total = BigInt((await store.get<string>(`topup:${day}`)) ?? '0') + added - (charged ?? 0n);
+                await store.put(`topup:${day}`, (total > 0n ? total : 0n).toString());
+                if (added > 0n) await store.put(`topupacct:${day}:${key}`, 1);
+              }
+            }
             // A relayed transaction that reverted cost us gas: refuse that signing
             // key and that client for a week (recovery resets excepted).
             if (r.status !== 'success') {
@@ -512,7 +531,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               if (reset) {
                 // Never ban anyone for a reset: a thief racing the owner can make
                 // it revert, and the owner's restore must still go through.
-                await store.put(`resetfail:${key}`, Date.now() + RESET_COOLDOWN_MS);
+                await store.put(`resetfail:${resetKind}:${key}`, Date.now() + RESET_COOLDOWN_MS);
               } else {
                 await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
                 if (slot !== 0n) await store.put(`ban:${client}`, Date.now() + BAN_MS);
@@ -610,7 +629,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           if (typeof p[0] !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(p[0])) throw new RpcError('bad address');
           // Optional second parameter: the nonce lane (0 is the recovery key's lock).
           // A device lane is also busy while a recovery operation is in flight.
-          result = inFlight.has(`${p[0].toLowerCase()}:0`) || (p[1] !== 0 && inFlight.has(p[0].toLowerCase()));
+          result = inFlight.has(`${p[0].toLowerCase()}:0`) || (Number(p[1]) !== 0 && inFlight.has(p[0].toLowerCase()));
           break;
         case 'eth_getUserOperationReceipt':
           result = await receipt(p[0]);

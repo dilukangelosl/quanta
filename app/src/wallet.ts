@@ -79,6 +79,7 @@ const RECOVERY_RESERVE = 256;
 // that covers that worst case, so filling slots first can not make it run out.
 const RESET_CALL_GAS = 500_000n;
 const RESTORE_CALL_GAS = 800_000n;
+const DEVICE_CALL_GAS_CAP = 600_000n;
 // Leaves a counter is raised by after the app did not shut down cleanly, in
 // case the browser lost the last counter write after a signature went out.
 const UNCLEAN_MARGIN = 8;
@@ -172,6 +173,8 @@ export interface Activity {
   surprise?: boolean;
   /** The user was already told about this record. */
   shown?: boolean;
+  /** The user was told it may have been sent: if it lands, block sending until that is shown. */
+  told?: boolean;
 }
 
 export interface Session {
@@ -1051,7 +1054,11 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
             const [a, b] = await Promise.all([readKey(session.address, 0), readKey(session.address, 0, crossCheck)]);
             if (!same(a[0], b[0]) || !same(a[1], b[1]) || a[2] !== b[2]) throw new WalletError('The two network providers disagree about this account. Try again later.');
             const [chainRoot, chainSeed, chainNext] = a;
-            if (!same(chainSeed, seed)) throw new WalletError('Another restore of this wallet finished first. Restore again.');
+            if (!same(chainSeed, seed)) {
+              // Rotated to one of our own next keys: this restore already finished.
+              if (setup.restore && setup.next.some((x) => same(x, chainSeed))) throw new WalletError('Your restore already finished. Reload to continue.');
+              throw new WalletError('Another restore of this wallet finished first. Restore again.');
+            }
             if (!same(chainRoot, bytesToHex(t.root))) throw tampered();
             const floor = await getFloor(session.address, seed);
             // Our own operations only ever leave the counter at setup.chainNext
@@ -1107,7 +1114,7 @@ function record(a: Activity) {
       // landed always raises the surprise, whichever write comes last.
       const cur = list[i];
       const final = (x: Activity) => x.status === 'success' || x.status === 'failed';
-      const told = cur.status === 'refused' || (cur.status === 'unknown' && !cur.shown);
+      const told = cur.status === 'refused' || (cur.status === 'unknown' && !cur.shown) || (!!cur.told && !cur.shown);
       let next = a;
       if (final(cur) && !final(a)) {
         // A landed record is final: a write built from an older read never
@@ -1129,11 +1136,11 @@ function friendly(e: unknown): Error {
   const text = String((e as { details?: string }).details || (e as Error).message || e);
   if (text.includes('AA21')) return new WalletError('Not enough APE to cover the network fee.');
   if (text.includes('AA22')) return new WalletError('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
-  if (text.includes('AA25')) return new WalletError('Another transaction from this device is in flight. Try again shortly.');
+  if (text.includes('AA25')) return new WalletError('Another transaction from this device is in flight. Try again shortly, from this device.');
   // Relayer text alone never moves a restore to the self paid reset.
   if (/AA3\d/.test(text)) return new WalletError('The free recovery reset was refused just now. Try again later.');
-  if (text.includes('already pending')) return new WalletError('Wait for your previous transaction to confirm.');
-  if (/rate limited/.test(text)) return new WalletError('Too many requests. Wait a minute and try again.');
+  if (text.includes('already pending')) return new WalletError('Wait for your previous transaction to confirm, then try again from this device.');
+  if (/rate limited/.test(text)) return new WalletError('Too many requests. Wait a minute and try again from this device: check Activity before sending it from another one.');
   // Temporary: never a reason to fund an account a thief may still sweep.
   if (/used up for today/.test(text)) return new WalletError('The free recovery reset is busy today. Try again later; do not send APE to this account while a lost device is still on it.');
   if (/recent recovery reset/.test(text)) return new WalletError('A recovery reset failed recently. Try again in an hour.');
@@ -1188,7 +1195,7 @@ async function settleRecord(session: Session, a: Activity, latest: bigint) {
     }
     const r = await findOp(a.userOpHash, latest - LOOKBACK);
     if (r) {
-      await record({ ...a, ...r, status: r.success ? 'success' : 'failed', surprise: a.status !== 'pending' && r.success });
+      await record({ ...a, ...r, status: r.success ? 'success' : 'failed', surprise: (a.status !== 'pending' || (!!a.told && !a.shown)) && r.success });
     } else if ((a.status === 'pending' || a.status === 'refused') && a.nonce !== undefined) {
       // The nonce moved on but no event was found. That should mean another
       // operation took the nonce, but a lying or lagging RPC can hide a landed
@@ -1253,6 +1260,9 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     throw friendly(e);
   })) as UserOperation<'0.7'>;
   if (callGas) op.callGasLimit = callGas;
+  // Unused call gas still pays the bundler 10%: an ordinary operation never
+  // needs more than this, so a padded estimate is refused rather than signed.
+  else if (op.callGasLimit > DEVICE_CALL_GAS_CAP) throw new WalletError('The relayer asked for an unusually high fee. Nothing was signed.');
   if (paidByPaymaster) {
     // QuantaPaymaster pays this recovery reset, so a drained account can still run it.
     op.paymaster = PAYMASTER;
@@ -1315,12 +1325,24 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
  * signed and no record changes.
  */
 async function agreedNonce(sender: Address, primary: bigint) {
-  const other = await crossCheck
-    .readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [sender, primary >> 64n] })
-    .catch(() => undefined);
-  if (other === undefined) throw new WalletError('Could not reach the second network provider. Try again shortly.');
-  if (other !== primary) throw new WalletError('The two network providers disagree about this account. Try again shortly.');
+  const read = (c: typeof publicClient) =>
+    c.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [sender, primary >> 64n] }).catch(() => undefined);
+  const [now, other] = await Promise.all([read(publicClient), read(crossCheck)]);
+  if (other === undefined || now === undefined) throw new WalletError('Could not reach the network providers. Try again shortly.');
+  // Both moved past what this operation was prepared at: something of ours
+  // landed meanwhile (often an earlier attempt). Never call that a disagreement.
+  if (now === other && now > primary) throw new WalletError('An earlier transaction went through while you were reviewing. Check Activity before sending again.');
+  if (other !== primary || now !== primary) throw new WalletError('The two network providers disagree about this account. Try again shortly.');
   return primary;
+}
+
+/** Remember the user was told this operation may have been sent. */
+function markTold(userOpHash: Hex) {
+  return withSigner(async () => {
+    const list = await activity();
+    const x = list.find((y) => y.userOpHash === userOpHash);
+    if (x && (x.status === 'pending' || x.status === 'unknown')) (x.told = true), await kvSet('activity', list);
+  });
 }
 
 async function refuseSurprise(nonce: bigint) {
@@ -1443,6 +1465,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
     }
     throw new WalletError('Submitted but not confirmed yet. Check Activity before sending again.');
   } catch (e) {
+    if (!(e as { notSent?: boolean }).notSent) await markTold(userOpHash).catch(() => {});
     if (e instanceof WalletError) throw e;
     throw new WalletError('This transaction may have been sent. Check Activity before trying again.');
   }
@@ -1574,7 +1597,10 @@ async function finishSetupWith(session: Session, send?: Sender): Promise<Session
     const slot = (await freeSlot(session.address)) ?? 1;
     await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT])], 'recovery', undefined, false, !!send), { kind: 'setup' }, send);
   }
-  return (await sync(session)).session;
+  // Everything landed: a provider blip now must not look like a failed setup.
+  return (await sync(session).catch(() => {
+    throw new WalletError('Setup went through. Reload to continue.');
+  })).session;
 }
 
 /** The first recovery epoch after the current one whose seed was never installed. */

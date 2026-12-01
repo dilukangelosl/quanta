@@ -55,6 +55,8 @@ const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
 const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
 const MAX_CALLDATA_BYTES = 8 * 1024;
+/** Refused before anything was broadcast: the wallet may safely build a new operation. */
+const NOT_SENT = -32500;
 /** Log the gist of an error only: viem's full messages carry request bodies with signed operations. */
 const short = (e: unknown) => String((e as { shortMessage?: string }).shortMessage ?? (e as Error).message ?? e).split('\n')[0].slice(0, 200);
 /** Most the relayer adds to the paymaster's deposit in a day. */
@@ -113,7 +115,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   let queued = 0;
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>) => {
-    if (queued >= MAX_QUEUE) throw new RpcError('relayer busy, try again shortly', -32000);
+    if (queued >= MAX_QUEUE) throw new RpcError('relayer busy, try again shortly', NOT_SENT);
     queued++;
     const run = queue.then(fn, fn).finally(() => queued--);
     queue = run.catch(() => {});
@@ -313,11 +315,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     // The paymaster pays preVerificationGas in full; never let it be padded.
     if (op.paymaster && op.preVerificationGas > preVerificationGas(op) + 10_000n) throw new RpcError('preVerificationGas too high');
     if (reset && ((await store.get<number>(`resetfail:${op.sender.toLowerCase()}`)) ?? 0) > Date.now()) {
-      throw new RpcError('a recent recovery reset for this account failed; try again in an hour', -32000);
+      throw new RpcError('a recent recovery reset for this account failed; try again in an hour', NOT_SENT);
     }
     const key = op.sender.toLowerCase();
     const slot = op.nonce >> 64n;
-    if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', -32000);
+    if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
 
     try {
       const deployed = await checkIsQuanta(op);
@@ -325,10 +327,13 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // block a recovery reset: a thief must not be able to get the owner's
       // account refused.
       const signerSeed = deployed ? await word(op.sender, keyWord(slot, 1n)) : '0x';
-      if (!reset && (await banned(`${key}:${signerSeed}`, client))) throw new RpcError('rejected', -32000);
+      if (!reset && (await banned(`${key}:${signerSeed}`, client))) throw new RpcError('rejected', NOT_SENT);
 
       const { baseFeePerGas } = await publicClient.getBlock();
       if (!baseFeePerGas || op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
+      // The top up covers the paid reset's prefund at its own fee cap; keep that
+      // cap near the real price so nobody can inflate what the relayer fronts.
+      if (op.paymaster && op.maxFeePerGas > baseFeePerGas * 2n) throw new RpcError('maxFeePerGas too high for a paid reset');
 
       const hash = getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
       const packed = toPackedUserOperation(op);
@@ -354,12 +359,23 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       } catch (e) {
         throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
       }
-      if (topUp) {
-        const day = Math.floor(Date.now() / 86_400_000);
-        const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
-        if (spent + topUp > PAYMASTER_DAILY_TOPUP) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', -32000);
+      // The daily budget is checked here and charged only once the sequencer
+      // accepts the transaction (below, inside the queue), so racing sends that
+      // are dropped on their conditions never use it up.
+      const chargeTopUp = async (spent: bigint) => {
         await store.put(`topup:${day}`, (spent + topUp).toString());
-      }
+        await store.put(`topupacct:${day}:${key}`, 1);
+        return topUp;
+      };
+      const day = Math.floor(Date.now() / 86_400_000);
+      const budget = async () => {
+        if (!topUp) return;
+        if (await store.get(`topupacct:${day}:${key}`)) throw new RpcError('recovery sponsorship for this account is used up for today; try again tomorrow', NOT_SENT);
+        const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+        if (spent + topUp > PAYMASTER_DAILY_TOPUP) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
+        return spent;
+      };
+      await budget();
 
       // The transaction is only valid while the state it was simulated against
       // holds: the signing slot's counter (or the empty recovery slot before
@@ -371,23 +387,38 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // pays: the paymaster's for a paid reset, the account's otherwise.
       const accountSlots = deployed ? [keyWord(slot, 0n), keyWord(slot, 1n), keyWord(slot, 2n)] : [keyWord(0n, 0n)];
       const payer = op.paymaster ? (PAYMASTER as Address) : op.sender;
+      // Lock before reading what the condition pins: once quanta_busy can see
+      // the lock, a change someone lands in reply is already in the pinned
+      // values, so it can not break the send.
+      if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
+      inFlight.add(key);
       const pinned: Record<Hex, Hex> = {};
-      for (const w of accountSlots) pinned[w] = await word(op.sender, w);
-      const condition = {
-        knownAccounts: {
-          [op.sender]: pinned,
-          [entryPoint07Address]: {
-            [nonceWord(op.sender, slot)]: await word(entryPoint07Address, nonceWord(op.sender, slot)),
-            [depositWord(payer)]: await word(entryPoint07Address, depositWord(payer)),
+      try {
+        for (const w of accountSlots) pinned[w] = await word(op.sender, w);
+      } catch (e) {
+        inFlight.delete(key);
+        throw e;
+      }
+      let condition;
+      try {
+        condition = {
+          knownAccounts: {
+            [op.sender]: pinned,
+            [entryPoint07Address]: {
+              [nonceWord(op.sender, slot)]: await word(entryPoint07Address, nonceWord(op.sender, slot)),
+              [depositWord(payer)]: await word(entryPoint07Address, depositWord(payer)),
+            },
           },
-        },
-      };
+        };
+      } catch (e) {
+        inFlight.delete(key);
+        throw e;
+      }
       const gasFloor =
         op.verificationGasLimit + (op.callGasLimit * 64n) / 63n + (op.paymasterVerificationGasLimit ?? 0n) + (op.paymasterPostOpGasLimit ?? 0n) + TX_OVERHEAD;
 
-      if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', -32000);
-      inFlight.add(key);
       let txHash: Hex | undefined;
+      let charged: bigint | undefined;
       try {
         await serial(async () => {
           const data = encodeFunctionData(request as never);
@@ -400,6 +431,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             throw new RpcError('account state changed, try again', -32500);
           }
           if (prepared.gas < gasFloor) prepared.gas = gasFloor;
+          const spent = await budget();
           const raw = await wallet.signTransaction(prepared as never);
           txHash = keccak256(raw);
           try {
@@ -414,8 +446,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             if (code === -32003 || /condition not met|nonce too low|insufficient funds|max fee per gas less than block base fee|intrinsic gas too low/i.test(text)) {
               throw new RpcError('account state changed, try again', -32500);
             }
+            // Might have been accepted: charge the budget as if it was.
+            if (spent !== undefined) charged = await chargeTopUp(spent);
             throw new RpcError('submitted, outcome not yet known', -32001);
           }
+          if (spent !== undefined) charged = await chargeTopUp(spent);
         });
       } catch (e) {
         if (!(e instanceof RpcError) || e.code !== -32001 || !txHash) {
@@ -438,6 +473,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           // A relayed transaction that reverted cost us gas: refuse that signing
           // key and that client for a week (recovery resets excepted).
           if (r.status !== 'success') {
+            // A reverted QuantaRescue call returned its value: give the budget back.
+            if (charged) {
+              const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+              await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
+            }
             if (reset) {
               // Never ban anyone for a reset: a thief racing the owner can make
               // it revert, and the owner's restore must still go through.

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveKeyTree, loadKeyTree, signWithLeaf, verify, Signer, LEN } from '../src/xmss.ts';
+import { deriveKeyTree, loadKeyTree, publicSeed, signWithLeaf, verify, Signer, LEN } from '../src/xmss.ts';
 
 const master = new Uint8Array(32).fill(7);
 const tree = deriveKeyTree(master, 0, 3);
@@ -50,4 +50,8 @@ test('loadKeyTree accepts matching leaves and rejects tampered ones', () => {
   const bad = bytes.slice();
   bad[7 * 32] ^= 1; // last leaf is always checked
   assert.throws(() => loadKeyTree(master, 0, 3, bad), /does not match/);
+});
+
+test('publicSeed matches the derived tree', () => {
+  assert.deepEqual(publicSeed(master, 0), tree.pkSeed);
 });

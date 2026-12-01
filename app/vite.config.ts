@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { createRelayer } from './relayer/handler.ts';
+import { createPairing } from './relayer/pairing.ts';
 
 // Serves the relayer at /api/relay during `npm run dev`, the same path the
 // Vercel function uses in production.
@@ -14,6 +15,19 @@ function relayer(env: Record<string, string>): Plugin {
         return;
       }
       const handle = createRelayer(env);
+      const mem = new Map<string, unknown>();
+      const pair = createPairing(
+        { get: async (k) => mem.get(k) as never, put: async (k, v) => void mem.set(k, v), delete: async (k) => mem.delete(k) },
+        33139,
+      );
+      server.middlewares.use('/api/pair', async (req, res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const r = await pair(req.method ?? 'GET', '/api/pair' + (req.url === '/' ? '' : req.url), body ? JSON.parse(body) : null);
+        res.statusCode = r.status;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(r.body));
+      });
       server.middlewares.use('/api/relay', async (req, res) => {
         let body = '';
         for await (const chunk of req) {

@@ -40,9 +40,10 @@ import { FACTORY, ACCOUNT_CODEHASH, accountAddress, factoryAbi } from '../src/co
 const VERIFICATION_GAS_DEPLOYED = 350_000n;
 const VERIFICATION_GAS_WITH_DEPLOY = 1_700_000n;
 const MAX_CALL_GAS = 3_000_000n;
-const UNDEPLOYED_CALL_GAS = 200_000n;
-// Canonical Quanta signature: 32 * (5 + 67 + height), height at most 20.
-const MAX_SIGNATURE_BYTES = 32 * (5 + 67 + 20);
+// Setup batches register a device and, on restore, rotate the recovery key.
+const UNDEPLOYED_CALL_GAS = 400_000n;
+// Canonical Quanta signature: 32 * (6 + 67 + height), height at most 20.
+const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 // Per client, per instance. Put a platform rate limit (Vercel Firewall) in
 // front for anything shared; this only stops one client hammering one process.
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -68,10 +69,23 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const inFlight = new Set<Address>();
   let window = 0;
   const hits = new Map<string, number>();
+  // Every submission goes through one queue, so the relayer key never races
+  // itself for a transaction nonce. Behind a single Durable Object this holds
+  // across the whole deployment.
+  // ponytail: one submission at a time; shard by sender if volume ever needs it.
+  let queue: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>) => {
+    const run = queue.then(fn, fn);
+    queue = run.catch(() => {});
+    return run;
+  };
 
   function limited(client: string) {
     const now = Math.floor(Date.now() / 60_000);
-    if (now !== window) (window = now), hits.clear();
+    if (now !== window) {
+      window = now;
+      hits.clear();
+    }
     const n = (hits.get(client) ?? 0) + 1;
     hits.set(client, n);
     return n > RATE_LIMIT_PER_MINUTE;
@@ -168,7 +182,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     };
   }
 
-  async function send(op: UserOperation<'0.7'>) {
+  function send(op: UserOperation<'0.7'>) {
+    return serial(() => sendNow(op));
+  }
+
+  async function sendNow(op: UserOperation<'0.7'>) {
     // Free checks first, so junk never costs an RPC call.
     if (op.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY || op.callGasLimit > MAX_CALL_GAS) {
       throw new RpcError('gas limits too high');

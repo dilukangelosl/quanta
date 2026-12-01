@@ -970,8 +970,19 @@ function record(a: Activity) {
   return withSigner(async () => {
     const list = await activity();
     const i = list.findIndex((x) => x.userOpHash === a.userOpHash);
-    if (i >= 0) list[i] = a;
-    else list.unshift(a);
+    if (i >= 0) {
+      // Merge against what is stored now, not a caller's stale copy: a record
+      // the user was told was not sent (or not confirmed) that turns out
+      // landed always raises the surprise, whichever write comes last.
+      const cur = list[i];
+      const told = cur.status === 'refused' || (cur.status === 'unknown' && !cur.shown);
+      if (a.status === 'refused' && (cur.status === 'success' || cur.status === 'failed')) {
+        a = { ...cur, surprise: cur.status === 'success' && !cur.shown };
+      } else if (a.status === 'success' && told) {
+        a = { ...a, surprise: true };
+      }
+      list[i] = a;
+    } else list.unshift(a);
     await kvSet('activity', list.slice(0, 100));
   });
 }
@@ -1070,7 +1081,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   const surprise = (await activity()).find((a) => a.surprise);
   if (surprise) {
     await record({ ...surprise, surprise: false });
-    throw new Error('An earlier transaction that was not confirmed went through after all. Check Activity before sending again.');
+    throw new Error('An earlier transaction may have gone through after all. Check Activity before sending again.');
   }
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
   // Every signature spends a leaf, even one the relayer then refuses, so wait
@@ -1150,7 +1161,7 @@ async function refuseSurprise(nonce: bigint) {
   );
   if (hit.length === 0) return;
   for (const a of hit) await record({ ...a, status: a.status === 'refused' ? 'unknown' : a.status, surprise: false, shown: true });
-  throw new Error('An earlier transaction that was not confirmed went through after all. Check Activity before sending again.');
+  throw new Error('An earlier transaction may have gone through after all. Check Activity before sending again.');
 }
 
 async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>) {
@@ -1232,8 +1243,10 @@ export async function finishSetup(session: Session): Promise<Session> {
       } catch (e) {
         // The paymaster refused (used this month, out of funds, fees too high):
         // pay for the reset from the account instead.
-        // Any answer that proves the paid reset was not sent allows the self paid one.
-        if (!(e as Error).message.startsWith('PAYMASTER') && !(e as { notSent?: boolean }).notSent) throw e;
+        // Only a refusal the paymaster will repeat (used this month, fees too
+        // high, no device it counts, used up for today) moves to the self paid
+        // reset; a passing refusal is retried as it is.
+        if (!(e as Error).message.startsWith('PAYMASTER')) throw e;
         await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
       }
     }

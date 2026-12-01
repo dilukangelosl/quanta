@@ -117,7 +117,9 @@ const bundler = createBundlerClient({
       const [a, b] = (await Promise.all([publicClient.getBlock(), crossCheck.getBlock()])).map((x) => x.baseFeePerGas ?? 0n);
       const [lo, hi] = a < b ? [a, b] : [b, a];
       if (hi > (lo * 3n) / 2n + 1_000_000_000n) throw new Error('The two network providers disagree about fees. Try again shortly.');
-      return { maxFeePerGas: (lo * 5n) / 4n, maxPriorityFeePerGas: 0n };
+      // Bid from the higher one: the tolerance caps any overbid, and a low
+      // liar can not leave a signed operation that never gets included.
+      return { maxFeePerGas: (hi * 5n) / 4n, maxPriorityFeePerGas: 0n };
     },
   },
 });
@@ -472,6 +474,14 @@ export function restoreWallet(mnemonic: string, password: string, expected: stri
 
 async function setUp(mnemonic: string, password: string, restore: boolean, expected: string | null, allowNew = false): Promise<Session> {
   const master = mnemonicToEntropy(normalize(mnemonic), wordlist);
+  try {
+    return await setUpFrom(master, password, restore, expected, allowNew);
+  } finally {
+    master.fill(0); // also when setup fails or stops to ask the user something
+  }
+}
+
+async function setUpFrom(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew: boolean): Promise<Session> {
   const rec0 = await tree(master, 0, RECOVERY_HEIGHT);
   const recovery = pub(rec0.tree);
   const address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
@@ -893,13 +903,18 @@ function ownEpoch(session: Session, pkSeed: Hex) {
   return -1;
 }
 
-/** The phrase while finishSetup holds it, so locking wipes it even mid flow. */
-let setupSecrets: { master: Uint8Array; tree: KeyTree } | null = null;
+/** Phrases held by running setup steps, so locking wipes them even mid flow. */
+const setupSecrets = new Set<{ master: Uint8Array; tree: KeyTree }>();
+/** Bumped on every lock: long flows compare it to stop, and drop what they made, once locked. */
+let locks = 0;
+export const lockCount = () => locks;
+const locked = () => new Error('The wallet was locked. Unlock it and try again.');
 
-export function lock(session: Session) {
+export function lock(session?: Session | null) {
+  locks++;
   void markClosed();
-  setupSecrets?.master.fill(0);
-  setupSecrets?.tree.skSeed.fill(0);
+  for (const x of setupSecrets) (x.master.fill(0), x.tree.skSeed.fill(0));
+  if (!session) return;
   session.secret.fill(0);
   session.tree.skSeed.fill(0);
   session.setup?.master?.fill(0);
@@ -1440,18 +1455,24 @@ async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
 export async function finishSetup(session: Session, password: string, eth?: EIP1193Provider): Promise<Session> {
   if (!session.setup) return session;
   // The phrase is decrypted only for these signatures and wiped right after.
+  const gen = locks;
   const s = await load();
   if (!s?.setup) return session;
   const send = eth ? await rescueSender(eth) : undefined;
+  if (locks !== gen) throw locked();
   const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
+  if (locks !== gen) throw (master.fill(0), locked());
   const tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
-  setupSecrets = { master, tree };
+  const held = { master, tree };
+  setupSecrets.add(held);
   try {
-    return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, send);
+    const out = await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, send);
+    if (locks !== gen) throw locked();
+    return out;
   } finally {
     master.fill(0);
     tree.skSeed.fill(0);
-    setupSecrets = null;
+    setupSecrets.delete(held);
   }
 }
 
@@ -1539,12 +1560,15 @@ export async function removeDevice(session: Session, slot: number) {
 
 /** Move this device to a fresh key tree. Signed by the current tree, so do it before it runs out. */
 export async function rotate(session: Session): Promise<Session> {
+  const gen = locks;
   const epoch = session.epoch + 1; // this device's secret is ours alone, so the next epoch is always unused
   const t = await tree(session.secret, epoch);
   const k = pub(t.tree);
   await submit(await prepare(session, [selfCall('rotateKey', [k.root, k.pkSeed, HEIGHT])], 'rotation'), { kind: 'rotate' });
   await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
   session.tree.skSeed.fill(0);
+  // Locked while this ran: never hand back a live key to a locked app.
+  if (locks !== gen) throw (t.tree.skSeed.fill(0), locked());
   return { ...session, epoch, tree: t.tree };
 }
 

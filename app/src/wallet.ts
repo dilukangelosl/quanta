@@ -18,6 +18,9 @@ import {
   bytesToHex,
   concat,
   createPublicClient,
+  createWalletClient,
+  custom,
+  type EIP1193Provider,
   encodeAbiParameters,
   encodeFunctionData,
   hexToBytes,
@@ -35,6 +38,7 @@ import {
   entryPoint07Address,
   formatUserOperationRequest,
   getUserOperationHash,
+  toPackedUserOperation,
   toSmartAccount,
   type SmartAccount,
   type UserOperation,
@@ -42,7 +46,7 @@ import {
 import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyId, type KeyTree } from '@quanta/sdk';
-import { FACTORY, PAYMASTER, PAYMASTER_INTERVAL_S, PAYMASTER_MAX_FEE, accountAbi, accountAddress, factoryAbi, paymasterAbi } from './contracts.ts';
+import { FACTORY, PAYMASTER, PAYMASTER_INTERVAL_S, PAYMASTER_MAX_FEE, RESCUE, accountAbi, accountAddress, factoryAbi, paymasterAbi, rescueAbi } from './contracts.ts';
 import { confirmCode, fingerprint, keyMac, linkCode, mailboxId, newNonce, newSecret, normalizeCode, parseLinkCode, type DeviceKey } from './pairing.ts';
 
 export const HEIGHT = 10; // 1024 signatures per device key tree
@@ -509,6 +513,8 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
 
   const device = await newDevice();
   const id = { address, recovery };
+  // Public seeds, worked out before the phrase is wiped below.
+  const seeds = setupSeeds(master, recEpoch);
   const stored: Stored = {
     v: 4,
     ...id,
@@ -516,7 +522,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     epoch: 0,
     leaves: b64(device.leaves),
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
-    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, restore, chainNext, ...setupSeeds(master, recEpoch) },
+    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, restore, chainNext, ...seeds },
   };
   // Everything that can fail is done; only now replace what is stored.
   // A restore after a crash: the recovery counter here may have lost its last write.
@@ -540,7 +546,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     secret: device.secret,
     recovery,
     vaultId: stored.vault.ct,
-    setup: { epoch: recEpoch, leaf, restore, chainNext, ...setupSeeds(master, recEpoch) },
+    setup: { epoch: recEpoch, leaf, restore, chainNext, ...seeds },
   };
 }
 
@@ -1126,7 +1132,7 @@ export interface Prepared {
   maxFee: bigint;
 }
 
-async function prepare(session: Session, calls: Call[], signer: Signer, callGas?: bigint, paidByPaymaster = false): Promise<Prepared> {
+async function prepare(session: Session, calls: Call[], signer: Signer, callGas?: bigint, paidByPaymaster = false, outsideFunds = false): Promise<Prepared> {
   await reconcile(session).catch(() => {});
   if ((await activity()).some((a) => a.status === 'pending' && Date.now() - a.time < PENDING_HOLD_MS)) {
     throw new Error('Your last transaction is still confirming. Check Activity, then try again.');
@@ -1187,7 +1193,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   if (paidByPaymaster) {
     // Passing: wait for fees to fall rather than move to a reset a thief can race.
     if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new Error('Network fees are too high for the free recovery reset right now. Try again later.');
-  } else {
+  } else if (!outsideFunds) {
     const [balance, deposit] = await Promise.all([
       publicClient.getBalance({ address: session.address }),
       publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [session.address] }),
@@ -1245,7 +1251,10 @@ async function refuseSurprise(nonce: bigint) {
   throw new Error('An earlier transaction may have gone through after all. Check Activity before sending again.');
 }
 
-async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>) {
+/** Sends a signed operation some other way than the relayer; returns its userOpHash. */
+type Sender = (op: UserOperation<'0.7'>) => Promise<Hex>;
+
+async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>, send?: Sender) {
   const userOpHash = getUserOperationHash({
     chainId: apeChain.id,
     entryPointAddress: entryPoint07Address,
@@ -1293,9 +1302,16 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
     throw e;
   }
   const from = (await publicClient.getBlockNumber()) - 5n;
-  const returned = await bundler
-    .request({ method: 'eth_sendUserOperation', params: [formatUserOperationRequest({ ...op, signature }), entryPoint07Address] }, { retryCount: 0 })
+  const sending = send
+    ? send({ ...op, signature })
+    : bundler.request({ method: 'eth_sendUserOperation', params: [formatUserOperationRequest({ ...op, signature }), entryPoint07Address] }, { retryCount: 0 });
+  const returned = await sending
     .catch(async (e) => {
+      // The user turned the transaction down in their other wallet: not sent.
+      if (send && (e as { code?: number; cause?: { code?: number } }).code === 4001) {
+        await record({ ...a, status: 'refused' });
+        throw Object.assign(new Error('The transaction was rejected in your other wallet.'), { notSent: true });
+      }
       // Only a definite refusal means the operation can not land. Anything else
       // (timeouts, network errors, an unclear relayer failure) stays pending and
       // is settled from the chain by nonce, so a retry can never pay twice.
@@ -1331,7 +1347,32 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
  * first (falling back to the account's own balance if the paymaster refuses). Once no device is left, a second operation rotates the recovery
  * key to an unused epoch and registers this device.
  */
-export async function finishSetup(session: Session, password: string): Promise<Session> {
+/**
+ * Funds and runs operations through QuantaRescue from another wallet (an
+ * injected EIP 1193 provider), in one transaction: a thief holding a device
+ * can not sweep funds that are never left in the account, and this needs
+ * neither the relayer nor its sponsorship budget.
+ */
+function rescueSender(eth: EIP1193Provider): Sender {
+  return async (op) => {
+    const wc = createWalletClient({ chain: apeChain, transport: custom(eth) });
+    const [from] = await wc.requestAddresses();
+    await wc.switchChain({ id: apeChain.id }).catch(() => {});
+    const required = (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
+    await wc.writeContract({
+      account: from,
+      chain: apeChain,
+      address: RESCUE,
+      abi: rescueAbi,
+      functionName: 'depositAndHandle',
+      args: [op.sender, required, [toPackedUserOperation(op)], from],
+      value: required,
+    });
+    return getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
+  };
+}
+
+export async function finishSetup(session: Session, password: string, eth?: EIP1193Provider): Promise<Session> {
   if (!session.setup) return session;
   // The phrase is decrypted only for these signatures and wiped right after.
   const s = await load();
@@ -1339,14 +1380,14 @@ export async function finishSetup(session: Session, password: string): Promise<S
   const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
   const tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
   try {
-    return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } });
+    return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, eth ? rescueSender(eth) : undefined);
   } finally {
     master.fill(0);
     tree.skSeed.fill(0);
   }
 }
 
-async function finishSetupWith(session: Session): Promise<Session> {
+async function finishSetupWith(session: Session, send?: Sender): Promise<Session> {
   const setup = session.setup!;
   const k = pub(session.tree);
   if (setup.restore) {
@@ -1354,7 +1395,8 @@ async function finishSetupWith(session: Session): Promise<Session> {
     // hide a thief's device and make us skip the reset.
     if ((await devicesAgreed(session.address)).length > 0) {
       const reset = [selfCall('resetDevices', [])];
-      try {
+      if (send) await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS, false, true), { kind: 'setup' }, send);
+      else try {
         await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS, true), { kind: 'setup' });
       } catch (e) {
         const text = (e as Error).message;
@@ -1384,10 +1426,10 @@ async function finishSetupWith(session: Session): Promise<Session> {
       selfCall('rotateKey', [next.root, next.pkSeed, RECOVERY_HEIGHT]),
       selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT]),
     ];
-    await submit(await prepare(session, calls, 'recovery', RESTORE_CALL_GAS), { kind: 'setup' });
+    await submit(await prepare(session, calls, 'recovery', RESTORE_CALL_GAS, false, !!send), { kind: 'setup' }, send);
   } else {
     const slot = (await freeSlot(session.address)) ?? 1;
-    await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT])], 'recovery'), { kind: 'setup' });
+    await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT])], 'recovery', undefined, false, !!send), { kind: 'setup' }, send);
   }
   return (await sync(session)).session;
 }

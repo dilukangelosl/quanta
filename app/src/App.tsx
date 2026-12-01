@@ -709,6 +709,30 @@ function Home(props: {
           >
             {busy === 'setup' ? 'Activating' : session.setup.restore ? 'Finish restore' : 'Activate'}
           </button>
+          {(window as { ethereum?: unknown }).ethereum !== undefined && (
+            <>
+              <p className="muted small">
+                Or pay the fees from another wallet in this browser (MetaMask or similar). It funds and runs each step in
+                one transaction, so nothing sits in this account for a lost device to take, and it does not depend on the
+                free reset.
+              </p>
+              <button
+                className="secondary"
+                disabled={!!busy || !setupPw}
+                onClick={() =>
+                  run('setup', async () => {
+                    const pw = setupPw;
+                    setSetupPw('');
+                    const eth = (window as unknown as { ethereum: import('viem').EIP1193Provider }).ethereum;
+                    props.setSession(await W.finishSetup(session, pw, eth));
+                    props.onResync();
+                  })
+                }
+              >
+                Pay from another wallet
+              </button>
+            </>
+          )}
         </Card>
       )}
 

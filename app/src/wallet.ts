@@ -354,7 +354,7 @@ async function keygen(secret: Uint8Array, id: KeyId): Promise<Uint8Array> {
       return new Promise<Uint8Array>((resolve, reject) => {
         const w = new Worker(new URL('./keygen.worker.ts', import.meta.url), { type: 'module' });
         w.onmessage = (e) => (resolve(e.data), w.terminate());
-        w.onerror = (e) => (reject(new WalletError(e.message)), w.terminate());
+        w.onerror = () => (reject(new WalletError('Key generation failed in this browser. Reload and try again.')), w.terminate());
         const copy = secret.slice();
         w.postMessage({ master: copy, id, from, to }, [copy.buffer]); // transferred, not left behind
       });
@@ -495,7 +495,12 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
 async function setUpFrom(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew: boolean, held: Set<KeyTree>, gen: number): Promise<Session> {
   // Registered so a lock wipes the phrase and these trees while setup runs.
   const live = (t: KeyTree) => (held.add(t), setupSecrets.add({ master, tree: t }), t);
+  // A lock wipes the phrase mid flow: stop as locked, never as a wrong phrase.
+  const alive = () => {
+    if (locks !== gen) throw locked();
+  };
   const rec0 = await tree(master, 0, RECOVERY_HEIGHT);
+  alive();
   live(rec0.tree);
   const recovery = pub(rec0.tree);
   const address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
@@ -520,9 +525,10 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
       // A restore picks its leaf from this counter, so both providers must agree on it.
       const [, otherSeed, otherNext] = await readKey(address, 0, crossCheck);
       if (!same(otherSeed, pkSeed) || otherNext !== nextLeaf) throw new WalletError('The two network providers disagree about this account. Try again later.');
+      alive();
       recEpoch = findEpoch(master, pkSeed, RECOVERY_HEIGHT);
       if (recEpoch < 0) throw new WalletError('This recovery phrase does not control this account');
-      if (recEpoch !== 0) (rec = await tree(master, recEpoch, RECOVERY_HEIGHT)), live(rec.tree);
+      if (recEpoch !== 0) (rec = await tree(master, recEpoch, RECOVERY_HEIGHT)), alive(), live(rec.tree);
       if (!same(bytesToHex(rec.tree.root), root)) throw new WalletError('On chain recovery key does not match this phrase');
       next = nextLeaf;
     }
@@ -677,7 +683,7 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
     await save(stored);
   });
   if (!before || !same(before, offer.address)) await kvSet('activity', []);
-  if (locks !== gen) throw savedButLocked();
+  if (locks !== gen) throw (device.secret.fill(0), device.tree.skSeed.fill(0), savedButLocked());
   startHeartbeat();
   return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
 }
@@ -719,8 +725,8 @@ export async function approveLink(session: Session, link: PendingLink) {
   if (slot === null) throw new WalletError('All 15 device slots are in use. Remove a device first.');
   await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'), { kind: 'link' });
   const offer: LinkOffer = { address: session.address, slot, recovery: session.recovery, nonce: newNonce() };
-  const posted = await fetch(`${API}/api/pair/${id}`, { method: 'POST', headers: json, body: JSON.stringify(offer) });
-  if (!posted.ok) throw new WalletError('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
+  const posted = await fetch(`${API}/api/pair/${id}`, { method: 'POST', headers: json, body: JSON.stringify(offer) }).catch(() => null);
+  if (!posted?.ok) throw new WalletError('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
   return confirmCode(secret, offer.nonce, session.address, slot, key, session.recovery);
 }
 
@@ -741,7 +747,14 @@ export async function unlock(password: string): Promise<Session> {
     address: s.address,
     slot: s.slot,
     epoch: s.epoch,
-    tree: loadKeyTree(secret, keyId(s.epoch), unb64(s.leaves), 4),
+    // Stored leaves that fail their spot check were changed on this device.
+    tree: (() => {
+      try {
+        return loadKeyTree(secret, keyId(s.epoch), unb64(s.leaves), 4);
+      } catch {
+        throw (secret.fill(0), tampered());
+      }
+    })(),
     secret,
     recovery: s.recovery,
     vaultId: s.vault.ct,
@@ -1390,41 +1403,49 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
     await record({ ...a, status: 'refused' });
     throw e;
   }
-  const from = (await publicClient.getBlockNumber()) - 5n;
-  const sending = send
-    ? send({ ...op, signature })
-    : bundler.request({ method: 'eth_sendUserOperation', params: [formatUserOperationRequest({ ...op, signature }), entryPoint07Address] }, { retryCount: 0 });
-  const returned = await sending
-    .catch(async (e) => {
-      // The user turned the transaction down in their other wallet: not sent.
-      if (send && rejected(e)) {
-        await record({ ...a, status: 'refused' });
-        throw Object.assign(new WalletError('The transaction was rejected in your other wallet.'), { notSent: true });
-      }
-      // Only a definite refusal means the operation can not land. Anything else
-      // (timeouts, network errors, an unclear relayer failure) stays pending and
-      // is settled from the chain by nonce, so a retry can never pay twice.
-      // Never delete a signed record: a lying relayer could have broadcast it
-      // anyway. Mark it, and reconcile still settles it from the chain.
-      if (refused(e)) {
-        await record({ ...a, status: 'refused' });
-        throw Object.assign(friendly(e), { notSent: true });
-      }
-      throw new WalletError('This transaction may have been sent. Check Activity before trying again.');
-    });
-  if (!same(returned, userOpHash)) throw new WalletError('The relayer answered for a different operation. Check Activity.');
+  // A signature exists from here on: whatever goes wrong, never invite a
+  // retry that could pay twice. Only our own messages (which already say
+  // whether it was sent) pass through; anything else may have been sent.
+  try {
+    const from = (await publicClient.getBlockNumber()) - 5n;
+    const sending = send
+      ? send({ ...op, signature })
+      : bundler.request({ method: 'eth_sendUserOperation', params: [formatUserOperationRequest({ ...op, signature }), entryPoint07Address] }, { retryCount: 0 });
+    const returned = await sending
+      .catch(async (e) => {
+        // The user turned the transaction down in their other wallet: not sent.
+        if (send && rejected(e)) {
+          await record({ ...a, status: 'refused' });
+          throw Object.assign(new WalletError('The transaction was rejected in your other wallet.'), { notSent: true });
+        }
+        // Only a definite refusal means the operation can not land. Anything else
+        // (timeouts, network errors, an unclear relayer failure) stays pending and
+        // is settled from the chain by nonce, so a retry can never pay twice.
+        // Never delete a signed record: a lying relayer could have broadcast it
+        // anyway. Mark it, and reconcile still settles it from the chain.
+        if (refused(e)) {
+          await record({ ...a, status: 'refused' });
+          throw Object.assign(friendly(e), { notSent: true });
+        }
+        throw new WalletError('This transaction may have been sent. Check Activity before trying again.');
+      });
+    if (typeof returned !== 'string' || !same(returned, userOpHash)) throw new WalletError('The relayer answered for a different operation. Check Activity.');
 
-  // Wait for the EntryPoint event ourselves rather than trusting a relayer receipt.
-  for (let i = 0; i < 60; i++) {
-    const r = await findOp(userOpHash, from).catch(() => undefined);
-    if (r) {
-      await record({ ...a, ...r, status: r.success ? 'success' : 'failed' });
-      if (!r.success) throw new WalletError('Transaction reverted');
-      return r.txHash;
+    // Wait for the EntryPoint event ourselves rather than trusting a relayer receipt.
+    for (let i = 0; i < 60; i++) {
+      const r = await findOp(userOpHash, from).catch(() => undefined);
+      if (r) {
+        await record({ ...a, ...r, status: r.success ? 'success' : 'failed' });
+        if (!r.success) throw new WalletError('Transaction reverted');
+        return r.txHash;
+      }
+      await new Promise((res) => setTimeout(res, 2000));
     }
-    await new Promise((res) => setTimeout(res, 2000));
+    throw new WalletError('Submitted but not confirmed yet. Check Activity before sending again.');
+  } catch (e) {
+    if (e instanceof WalletError) throw e;
+    throw new WalletError('This transaction may have been sent. Check Activity before trying again.');
   }
-  throw new WalletError('Submitted but not confirmed yet. Check Activity before sending again.');
 }
 
 /**

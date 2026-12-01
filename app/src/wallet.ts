@@ -1132,8 +1132,11 @@ function record(a: Activity) {
 }
 
 
-function friendly(e: unknown): Error {
+function friendly(e: unknown, paid = false): Error {
   const text = String((e as { details?: string }).details || (e as Error).message || e);
+  // A paymaster paid reset never needs the account's APE: relayer text must
+  // not push a restore toward funding an account a lost device can sweep.
+  if (paid && text.includes('AA21')) return new WalletError('The free recovery reset was refused just now. Try again later.');
   if (text.includes('AA21')) return new WalletError('Not enough APE to cover the network fee.');
   if (text.includes('AA22')) return new WalletError('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
   if (text.includes('AA25')) return new WalletError('Another transaction from this device is in flight. Try again shortly, from this device.');
@@ -1258,7 +1261,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     ? { verificationGasLimit: (await deployedAgreed(session.address)) ? 350_000n : 2_400_000n, callGasLimit: callGas ?? 400_000n, preVerificationGas: 200_000n }
     : {};
   const op = (await bundler.prepareUserOperation({ account, calls, ...gas }).catch((e) => {
-    throw friendly(e);
+    throw friendly(e, paidByPaymaster);
   })) as UserOperation<'0.7'>;
   if (callGas) op.callGasLimit = callGas;
   // Unused call gas still pays the bundler 10%: an ordinary operation never
@@ -1274,7 +1277,8 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   }
   // If the chain nonce skips past an operation of ours still pending in this
   // lane, a second provider has to confirm it before we sign a new one.
-  await refuseSurprise(await agreedNonce(op.sender, op.nonce));
+  const agreedNow = await agreedNonce(op.sender, op.nonce);
+  await withSigner(() => refuseSurprise(agreedNow));
   const lane = op.nonce >> 64n;
   const skipped = (await activity()).some(
     (a) => a.status === 'pending' && a.nonce !== undefined && BigInt(a.nonce) >> 64n === lane && BigInt(a.nonce) < op.nonce,
@@ -1352,6 +1356,7 @@ function markTold(userOpHash: Hex) {
   });
 }
 
+/** Call only while holding the signer lock: it writes the list directly (Web Locks are not reentrant). */
 async function refuseSurprise(nonce: bigint) {
   const lane = nonce >> 64n;
   const list = await activity();
@@ -1364,11 +1369,16 @@ async function refuseSurprise(nonce: bigint) {
       ((a.status === 'refused' || a.status === 'pending' || (a.status === 'unknown' && !a.shown)) &&
         a.nonce !== undefined &&
         !landed.has(a.nonce) &&
-        BigInt(a.nonce) >> 64n === lane &&
-        BigInt(a.nonce) < nonce),
+        // Another lane (an earlier slot of this device) blocks whatever its
+        // nonce, except a pending record whose nonce may simply never be used.
+        (BigInt(a.nonce) >> 64n === lane ? BigInt(a.nonce) < nonce : a.status !== 'pending')),
   );
   if (hit.length === 0) return;
-  for (const a of hit) await record({ ...a, status: a.status === 'refused' ? 'unknown' : a.status, surprise: false, shown: true });
+  const seen = new Set(hit);
+  await kvSet(
+    'activity',
+    list.map((a) => (seen.has(a) ? { ...a, status: a.status === 'refused' ? ('unknown' as const) : a.status, surprise: false, shown: true } : a)),
+  );
   throw new WalletError('An earlier transaction may have gone through after all. Check Activity before sending again.');
 }
 
@@ -1454,7 +1464,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
         // anyway. Mark it, and reconcile still settles it from the chain.
         if (refused(e)) {
           await record({ ...a, status: 'refused' });
-          throw Object.assign(friendly(e), { notSent: true });
+          throw Object.assign(friendly(e, op.paymaster === PAYMASTER), { notSent: true });
         }
         throw new WalletError('This transaction may have been sent. Check Activity before trying again.');
       });

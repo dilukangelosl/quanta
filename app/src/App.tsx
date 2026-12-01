@@ -4,6 +4,9 @@ import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
 import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
 
+/** How long the new device listens for an approval: just under the mailbox's 15 minutes. */
+const LINK_LISTEN_MS = 14 * 60_000;
+
 /** Our own messages as they are; anything from the network as a fixed string, never its text. */
 const message = (e: unknown) =>
   e instanceof BaseError || !(e instanceof Error) ? 'The network did not answer as expected. Try again shortly.' : e.message;
@@ -373,6 +376,10 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       const d = await W.newDevice();
       setLink({ ...(await W.requestLink(d)), at: Date.now() });
       setDevice(d);
+      // Nothing from the old code may carry over.
+      setOffer(null);
+      setSeen([]);
+      setTyped('');
       setStep('code');
     } catch (e) {
       setError(message(e));
@@ -381,17 +388,20 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   }
 
   useEffect(() => {
-    if ((step !== 'code' && step !== 'confirm') || !link || !device) return;
+    if ((step !== 'code' && step !== 'confirm' && step !== 'expired') || !link || !device) return;
     const t = setInterval(async () => {
-      // Stop showing the code well before the mailbox forgets it (the
-      // confirm step, once reached, does not expire).
+      // Stop showing the code well before the mailbox forgets it, but keep
+      // listening until it does: an approval may already be under way. (The
+      // confirm step, once reached, does not expire.)
       if (step === 'code' && Date.now() - link.at > CODE_LIFETIME_MS) return setStep('expired');
+      if (step === 'expired' && Date.now() - link.at > LINK_LISTEN_MS) return;
       try {
         const offers = await W.pollLink(link.id, device, link.secret);
         // Keep what we saw: the mailbox expires, our confirmation should not.
         if (offers.length) setSeen((old) => [...old, ...offers.filter((o) => !old.some((x) => JSON.stringify(x) === JSON.stringify(o)))]);
-        if (offers.length && step === 'code') setStep('confirm');
+        if (offers.length && step !== 'confirm') setStep('confirm');
       } catch (e) {
+        if (step === 'expired') return;
         setError(message(e));
         setStep('expired');
       }
@@ -455,9 +465,10 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       {step === 'confirm' && offer && (
         <div className="note">
           <strong>This device will join account</strong>
-          <p className="code small-code">{offer.address}</p>
+          <p className="code small-code">{offer.address.slice(2).match(/.{4}/g)!.join(' ')}</p>
           Check this is your wallet's address, the one your other device shows on its Home screen and you receive funds
-          at, then finish. If it is not, stop: someone else answered your code.
+          at. Compare the whole address, middle included: a look alike can match the start and end. If it is not yours,
+          stop: someone else answered your code.
           {error && <p className="error">{error}</p>}
           <div className="row">
             <button type="button" className="secondary" onClick={onBack}>

@@ -151,6 +151,8 @@ export interface Activity {
   txHash?: Hex;
   /** Landed after the wallet had said it was not sent; blocks sending until shown once. */
   surprise?: boolean;
+  /** The user was already told about this record. */
+  shown?: boolean;
 }
 
 export interface Session {
@@ -398,7 +400,13 @@ export async function devices(address: Address): Promise<Device[]> {
       .filter((d) => BigInt(d.root) !== 0n);
   };
   const [a, b] = await Promise.all([read(publicClient), read(crossCheck).catch(() => [] as Device[])]);
-  return [...a, ...b.filter((d) => !a.some((x) => x.slot === d.slot && same(x.root, d.root)))].sort((x, y) => x.slot - y.slot);
+  // Same key on both: keep the later activation, so a lying provider can not
+  // make a waiting device look active and hide the warning.
+  const merged = a.map((d) => {
+    const o = b.find((x) => x.slot === d.slot && same(x.root, d.root));
+    return o && o.activeAfter > d.activeAfter ? { ...d, activeAfter: o.activeAfter } : d;
+  });
+  return [...merged, ...b.filter((d) => !a.some((x) => x.slot === d.slot && same(x.root, d.root)))].sort((x, y) => x.slot - y.slot);
 }
 
 /** A random free device slot, or null. Random so concurrent links rarely collide. */
@@ -603,8 +611,10 @@ export async function fetchLink(typedCode: string): Promise<PendingLink> {
   if (!secret) throw new Error('That code is incomplete or has a typo. Check all 20 characters on the new device.');
   const id = mailboxId(secret);
   const res = await fetch(`${API}/api/pair/${id}`);
-  if (!res.ok) throw new Error('No device is waiting with that code. Codes expire after 15 minutes.');
-  const { key, mac, offers } = (await res.json()) as { key: DeviceKey; mac: Hex; offers?: unknown[] };
+  if (!res.ok) throw new Error('No device is waiting with that code. Codes expire after 10 minutes.');
+  const body = (await res.json().catch(() => null)) as { key: DeviceKey; mac: Hex; offers?: unknown[] } | null;
+  if (!body?.key) throw new Error('The link server returned an unexpected answer. Try again.');
+  const { key, mac, offers } = body;
   if (key.height !== HEIGHT || !same(keyMac(secret, apeChain.id, key), mac)) {
     throw new Error('Link server returned a key that does not match the code.');
   }
@@ -683,7 +693,9 @@ async function skipAfterCrash(address: Address, deviceSeed: Hex | null, others: 
     if (!crashed) return;
     if (deviceSeed) {
       const f = await getFloor(address, deviceSeed);
-      await raiseFloor(address, deviceSeed, Math.min(f + UNCLEAN_MARGIN, Math.max(f, SEND_LIMIT)));
+      // Even into the rotation reserve: a lost write there must not be signed
+      // again. If that uses up the tree, the device has to be linked again.
+      await raiseFloor(address, deviceSeed, f + UNCLEAN_MARGIN);
     }
     for (const seed of others) await raiseFloor(address, seed, (await getFloor(address, seed)) + UNCLEAN_MARGIN);
   });
@@ -1047,7 +1059,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   // Every signature spends a leaf, even one the relayer then refuses, so wait
   // out the relayer's lock on this account before signing anything.
   for (let i = 0; ; i++) {
-    const busy = await bundler.request({ method: 'quanta_busy', params: [session.address] } as never).catch(() => false);
+    const busy = await bundler.request({ method: 'quanta_busy', params: [session.address, signer === 'recovery' ? 0 : session.slot] } as never).catch(() => false);
     if (!busy) break;
     if (i >= 20) throw new Error('Wait for your previous transaction to confirm.');
     await new Promise((r) => setTimeout(r, 3000));
@@ -1073,11 +1085,10 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   }
   // If the chain nonce skips past an operation of ours still pending in this
   // lane, a second provider has to confirm it before we sign a new one.
-  // Refused and unknown records count too: a relayer that claimed to refuse
-  // an operation may still have broadcast it.
+  await refuseSurprise(op.nonce);
   const lane = op.nonce >> 64n;
   const skipped = (await activity()).some(
-    (a) => ['pending', 'refused', 'unknown'].includes(a.status) && a.nonce !== undefined && BigInt(a.nonce) >> 64n === lane && BigInt(a.nonce) < op.nonce,
+    (a) => a.status === 'pending' && a.nonce !== undefined && BigInt(a.nonce) >> 64n === lane && BigInt(a.nonce) < op.nonce,
   );
   if (skipped) {
     const confirmed = await crossCheck.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [session.address, lane] });
@@ -1100,6 +1111,31 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   return { account, op, maxFee };
 }
 
+/**
+ * Only this device signs in its lane, so a record the wallet reported as not
+ * sent (refused, or unknown and not yet shown) whose nonce is below the next
+ * one did land. Say so once, and sign nothing until the user has seen it.
+ */
+async function refuseSurprise(nonce: bigint) {
+  const lane = nonce >> 64n;
+  const list = await activity();
+  // A nonce one of our own landed operations took explains a refused record
+  // (a refused paid reset followed by the self paid one, say).
+  const landed = new Set(list.filter((a) => a.status === 'success' || a.status === 'failed').map((a) => a.nonce));
+  const hit = list.filter(
+    (a) =>
+      a.surprise ||
+      ((a.status === 'refused' || (a.status === 'unknown' && !a.shown)) &&
+        a.nonce !== undefined &&
+        !landed.has(a.nonce) &&
+        BigInt(a.nonce) >> 64n === lane &&
+        BigInt(a.nonce) < nonce),
+  );
+  if (hit.length === 0) return;
+  for (const a of hit) await record({ ...a, status: a.status === 'refused' ? 'unknown' : a.status, surprise: false, shown: true });
+  throw new Error('A transaction you were told was not sent went through after all. Check Activity before sending again.');
+}
+
 async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>) {
   const userOpHash = getUserOperationHash({
     chainId: apeChain.id,
@@ -1110,7 +1146,11 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
   // Claim the record before signing, atomically, so neither a resubmission
   // nor a second tab can ever sign and send the same operation twice.
   const a: Activity = { ...entry, userOpHash, nonce: op.nonce.toString(), time: Date.now(), status: 'pending' };
+  await reconcile({ address: op.sender } as Session).catch(() => {});
   await withSigner(async () => {
+    // Again under the lock: a refused operation may have landed while the
+    // review was open.
+    await refuseSurprise(op.nonce);
     const list = await activity();
     if (list.some((x) => x.userOpHash === userOpHash)) throw new Error('This transaction was already submitted. Check Activity.');
     await kvSet('activity', [a, ...list].slice(0, 100));

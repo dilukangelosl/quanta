@@ -35,15 +35,24 @@ const isKey = (k: unknown): k is DeviceKey => {
 const cleanKey = (k: DeviceKey): DeviceKey => ({ root: k.root.toLowerCase() as DeviceKey['root'], pkSeed: k.pkSeed.toLowerCase() as DeviceKey['pkSeed'], height: k.height });
 
 type Offer = { address: string; slot: number; recovery: DeviceKey; nonce: string };
-type Entry = { key: DeviceKey; mac: string; at: number; born?: number; offers: Offer[]; client: string };
-// Per client counts are the creation times of that client's links, so a link
-// stops counting the moment it expires instead of at the next sweep.
-const fresh = (times: unknown) => (Array.isArray(times) ? (times as number[]).filter((t) => Date.now() - t <= TTL_MS) : []);
+type Entry = { key: DeviceKey; mac: string; at: number; offers: Offer[]; client: string };
 
 /** `schedule` asks the host to call `sweep` later (a Durable Object alarm). */
 export function createPairing(store: Store, schedule: (at: number) => Promise<void> = async () => {}) {
   const json = (status: number, body: unknown) => ({ status, body });
   const expired = (e: Entry) => Date.now() - e.at > TTL_MS;
+  // A client's quota is the list of its mailbox ids that are still live, so a
+  // link counts for exactly as long as it lives (offers extend it), and stops
+  // the moment it expires rather than at the next sweep.
+  const fresh = async (ids: unknown) => {
+    const out: string[] = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      if (typeof id !== 'string') continue;
+      const e = await store.get<Entry>(`pair:${id}`);
+      if (e && !expired(e)) out.push(id);
+    }
+    return out;
+  };
 
   async function count() {
     return (await store.get<number>('meta:count')) ?? 0;
@@ -69,25 +78,25 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
   async function sweep() {
     try {
       let live = 0;
-      const perClient = new Map<string, number[]>();
-      const bump = (k: string, t: number) => perClient.set(k, [...(perClient.get(k) ?? []), t]);
+      const perClient = new Map<string, string[]>();
+      const bump = (k: string, id: string) => perClient.set(k, [...(perClient.get(k) ?? []), id]);
       for await (const [k, e] of each<Entry>('pair:')) {
         if (expired(e)) {
           await store.put(`used:${k.slice(5)}`, e.at);
           await store.delete(k);
         } else {
           live++;
-          const t = e.born ?? e.at;
-          bump(e.client, t);
+          const id = k.slice(5);
+          bump(e.client, id);
           const n = net48(e.client);
-          if (n) bump(n, t);
+          if (n) bump(n, id);
         }
       }
       // Counts first: a long tombstone pass must never leave them stuck high.
       await store.put('meta:count', live);
       for await (const [k] of each<unknown>('client:')) {
-        const times = fresh(perClient.get(k.slice('client:'.length)));
-        if (times.length) await store.put(k, times);
+        const ids = perClient.get(k.slice('client:'.length)) ?? [];
+        if (ids.length) await store.put(k, ids);
         else await store.delete(k);
       }
       for await (const [k, at] of each<number>('used:')) if (Date.now() - at > KEEP_MS) await store.delete(k);
@@ -113,14 +122,13 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       await schedule(Date.now() + TTL_MS);
       const n = await count();
       if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
-      const mine = fresh(await store.get(`client:${client}`));
+      const mine = await fresh(await store.get(`client:${client}`));
       const block = net48(client);
-      const mine48 = block ? fresh(await store.get(`client:${block}`)) : [];
+      const mine48 = block ? await fresh(await store.get(`client:${block}`)) : [];
       if (mine.length >= MAX_PER_CLIENT || mine48.length >= MAX_PER_48) return json(429, { error: 'too many pending links, wait a few minutes' });
-      const now = Date.now();
-      await store.put(`pair:${b.id}`, { key, mac: b.mac.toLowerCase(), at: now, born: now, offers: [], client } satisfies Entry);
-      await store.put(`client:${client}`, [...mine, now]);
-      if (block) await store.put(`client:${block}`, [...mine48, now]);
+      await store.put(`pair:${b.id}`, { key, mac: b.mac.toLowerCase(), at: Date.now(), offers: [], client } satisfies Entry);
+      await store.put(`client:${client}`, [...mine, b.id]);
+      if (block) await store.put(`client:${block}`, [...mine48, b.id]);
       await store.put('meta:count', n + 1);
       await schedule(Date.now() + TTL_MS);
       return json(200, { id: b.id });

@@ -56,11 +56,8 @@ const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
 const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
 const MAX_CALLDATA_BYTES = 8 * 1024;
-/** QuantaFactory v5.1 was deployed at this block; no account predates it. */
-const FACTORY_BLOCK = 56_401_036n;
 /** About a week of ApeChain blocks (one a second or so). */
 const ESTABLISHED_BLOCKS = 600_000n;
-const LOG_CHUNK = 400_000n;
 /** Refused before anything was broadcast: the wallet may safely build a new operation. */
 const NOT_SENT = -32500;
 /** Log the gist of an error only: viem's full messages carry request bodies with signed operations. */
@@ -298,23 +295,22 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const word = async (address: Address, slot: Hex) => toHex(BigInt((await publicClient.getStorageAt({ address, slot })) || '0x0'), { size: 32 });
 
   /**
-   * Whether the account's recovery key was first set at least a week ago,
-   * from its first KeySet event for slot 0. Cached once established.
+   * Whether the account already existed about a week ago: one historical
+   * code read (its recovery key is set when it is deployed). Cached once
+   * true; any failure counts as young.
    */
   async function established(account: Address) {
     const k = `born:${account.toLowerCase()}`;
     if (await store.get<boolean>(k)) return true;
-    const latest = await publicClient.getBlockNumber();
-    const cutoff = latest - ESTABLISHED_BLOCKS;
-    for (let from = FACTORY_BLOCK; from <= cutoff; from += LOG_CHUNK) {
-      const to = from + LOG_CHUNK - 1n < cutoff ? from + LOG_CHUNK - 1n : cutoff;
-      const logs = await publicClient.getContractEvents({ address: account, abi: accountAbi, eventName: 'KeySet', args: { slot: 0n }, fromBlock: from, toBlock: to });
-      if (logs.length) {
-        await store.put(k, true);
-        return true;
-      }
+    try {
+      const blockNumber = (await publicClient.getBlockNumber()) - ESTABLISHED_BLOCKS;
+      const code = await publicClient.getCode({ address: account, blockNumber });
+      if (!code || code === '0x') return false;
+      await store.put(k, true);
+      return true;
+    } catch {
+      return false;
     }
-    return false;
   }
 
   async function banned(...ids: string[]) {

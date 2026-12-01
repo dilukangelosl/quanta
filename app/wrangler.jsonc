@@ -11,7 +11,7 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": true
   },
   "durable_objects": {
     "bindings": [
@@ -24,6 +24,7 @@
     { "tag": "v2", "new_sqlite_classes": ["Mailbox"] }
   ],
   "ratelimits": [{ "name": "LIMITER", "namespace_id": "33139", "simple": { "limit": 60, "period": 60 } }],
-  "observability": { "enabled": true }
+  // Off: request logs would record link mailbox ids.
+  "observability": { "enabled": false }
   // RELAYER_PRIVATE_KEY is a secret: wrangler secret put RELAYER_PRIVATE_KEY
 }

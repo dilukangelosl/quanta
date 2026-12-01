@@ -101,6 +101,8 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       const key = cleanKey(b.key);
       // Never reuse an id, live or expired.
       if ((await store.get(`pair:${b.id}`)) || (await store.get(`used:${b.id}`))) return json(409, { error: 'id taken' });
+      // Keep the sweep scheduled even when full, so counts always come back down.
+      await schedule(Date.now() + TTL_MS);
       const n = await count();
       if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
       const mine = (await store.get<number>(`client:${client}`)) ?? 0;
@@ -135,6 +137,8 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       if (!e.offers.some((x) => JSON.stringify(x) === JSON.stringify(offer))) {
         if (e.offers.length >= MAX_OFFERS) return json(409, { error: 'too many offers for this code' });
         e.offers.push(offer);
+        // An answered link lives another 15 minutes, so the new device can finish.
+        e.at = Date.now();
         await store.put(`pair:${code}`, e);
       }
       return json(200, { ok: true });

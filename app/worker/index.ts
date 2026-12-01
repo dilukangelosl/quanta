@@ -123,6 +123,11 @@ export class Mailbox extends DurableObject<Env> {
 export default {
   async fetch(req: Request, env: Env) {
     const url = new URL(req.url);
+    // Never serve the wallet, or answer the API, over plain HTTP.
+    if (url.protocol === 'http:') {
+      url.protocol = 'https:';
+      return Response.redirect(url.toString(), 301);
+    }
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
 
     const who = client(req);

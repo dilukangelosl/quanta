@@ -55,6 +55,9 @@ const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
 const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
 const MAX_CALLDATA_BYTES = 8 * 1024;
+const PAYMASTER_MIN_DEPOSIT = 400_000_000_000_000_000n; // 0.4 APE, a couple of resets' prefund
+const PAYMASTER_TOPUP = 200_000_000_000_000_000n;
+const PAYMASTER_DAILY_TOPUP = 1_000_000_000_000_000_000n;
 // Room the handleOps transaction needs beyond the op's own limits: EntryPoint
 // bookkeeping, the 63/64 rule and the refund. Without it an op that burns its
 // whole call gas could run the outer transaction out of gas at our expense.
@@ -170,7 +173,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     };
     if (
       op.paymaster &&
-      (op.paymasterVerificationGasLimit! > 150_000n ||
+      (op.paymasterVerificationGasLimit! > 250_000n ||
         op.paymasterPostOpGasLimit! < 50_000n ||
         op.paymasterPostOpGasLimit! > 100_000n ||
         op.paymasterData !== '0x' ||
@@ -282,6 +285,27 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     );
   const word = async (address: Address, slot: Hex) => toHex(BigInt((await publicClient.getStorageAt({ address, slot })) || '0x0'), { size: 32 });
 
+  /**
+   * Keep QuantaPaymaster able to pay: the EntryPoint wants a whole reset's
+   * prefund on deposit before it uses it. Refill from the relayer's float when
+   * it runs low, at most PAYMASTER_DAILY_TOPUP a day.
+   */
+  async function topUpPaymaster() {
+    try {
+      const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
+      if (deposit >= PAYMASTER_MIN_DEPOSIT) return;
+      const day = Math.floor(Date.now() / 86_400_000);
+      const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+      if (spent + PAYMASTER_TOPUP > PAYMASTER_DAILY_TOPUP) return;
+      await store.put(`topup:${day}`, (spent + PAYMASTER_TOPUP).toString());
+      await serial(() =>
+        wallet.writeContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'depositTo', args: [PAYMASTER as Address], value: PAYMASTER_TOPUP }),
+      );
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
   async function banned(...ids: string[]) {
     for (const id of ids) if (((await store.get<number>(`ban:${id}`)) ?? 0) > Date.now()) return true;
     return false;
@@ -382,7 +406,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // A rejected condition is a definite no; anything else might still
             // have been accepted, so say so rather than inviting a retry.
             const code = (e as { code?: number; cause?: { code?: number } }).code ?? (e as { cause?: { code?: number } }).cause?.code;
-            if (code === -32003 || /condition not met/i.test(String((e as Error).message))) {
+            const text = String((e as Error).message);
+            // Definite rejections: the transaction can not be in the pool.
+            if (code === -32003 || /condition not met|nonce too low|insufficient funds|max fee per gas less than block base fee|intrinsic gas too low/i.test(text)) {
               throw new RpcError('account state changed, try again', -32500);
             }
             throw new RpcError('submitted, outcome not yet known', -32001);
@@ -401,6 +427,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         throw e;
       }
 
+      if (op.paymaster) void topUpPaymaster();
       receipts.set(hash, txHash!);
       if (receipts.size > 1000) receipts.delete(receipts.keys().next().value!);
       publicClient
@@ -410,7 +437,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           // key and that client for a week (recovery resets excepted).
           if (r.status !== 'success') {
             if (reset) {
+              // Never ban an account for a reset, but do refuse the client.
               await store.put(`resetfail:${key}`, Date.now() + RESET_COOLDOWN_MS);
+              await store.put(`ban:${client}`, Date.now() + BAN_MS);
             } else {
               await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
               await store.put(`ban:${client}`, Date.now() + BAN_MS);

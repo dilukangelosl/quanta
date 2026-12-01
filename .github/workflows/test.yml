@@ -95,3 +95,5 @@ jobs:
         working-directory: app
       - run: npm run build
         working-directory: app
+      - run: npm run build:extension
+        working-directory: app

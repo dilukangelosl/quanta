@@ -12,36 +12,44 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 
 | Chain | Contract | Address |
 | --- | --- | --- |
-| ApeChain (33139) | QuantaFactory v2 | [`0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`](https://apescan.io/address/0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685#code) |
+| ApeChain (33139) | QuantaFactory v3 | [`0x5071c0Faf524804755CE208754F6E3E3d9f32F56`](https://apescan.io/address/0x5071c0Faf524804755CE208754F6E3E3d9f32F56#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
-Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
+Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0x5071c0Faf524804755CE208754F6E3E3d9f32F56). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 
-The v1 factory at `0x73D026d5670FdB2000e495BeD499b2BaE08b271C` is retired. Accounts it created keep working on chain, but the current wallet does not open them. v2 came out of an internal review: key derivation now binds chain id and tree height, signatures bind the root, the account refuses reused public seeds and non canonical signature encodings, and the factory has no salt.
+Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C` and v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`. Their accounts keep working on chain, but the current wallet does not open them.
+
+The wallet is live at https://quanta.blocklabsstudio.com (a Cloudflare Worker that also runs the relayer).
 
 ## Using the wallet
 
-The `app/` folder is a complete browser wallet for ApeChain.
+Every device gets its own key. Your 24 words are a recovery key, not something any device keeps.
 
-1. **Create.** Quanta shows a 24 word recovery phrase, checks that you wrote it down, and asks for a password that encrypts it on this device. It then builds 1,024 one time keys in your browser, which takes a few seconds.
-2. **Fund.** Send APE to your address. The account is not deployed yet, but the address is already yours.
-3. **Send.** Enter a recipient and amount, review, confirm. Your first transaction also deploys the account, a one time cost of about 0.17 APE. After that a transfer costs a few cents.
-4. **Watch key health.** Every transaction uses one key. When fewer than 64 are left, press Rotate to switch to a fresh set of 1,024.
-5. **Restore.** On a new device, enter your 24 words. Quanta finds your account and its current key set on chain and skips ahead past any keys the old device might have used. Rotate right after restoring, and only restore once the old device is gone.
+1. **Create.** Write down the 24 word recovery phrase, then set a password for this device. Quanta builds two key sets on the device: the recovery key from your phrase, and a random key that belongs only to this device.
+2. **Fund and activate.** Send APE to your address, then press Activate. One transaction, signed with the recovery key, deploys the account and registers this device. A new account costs roughly 0.2 APE in fees. After that the app wipes the phrase; the paper copy is the only one.
+3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be, and confirming signs exactly what you reviewed.
+4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 12 character code. Type it under Devices on a device you already have and approve. That device shows a 6 character code; type it on the new device to finish. The new device never sees your phrase.
+5. **Lost a device.** Remove it from the Devices list on any other device. If every device is gone, *Restore with recovery phrase* on a new one. That registers the new device, rotates the recovery key and, by default, removes every other device.
+6. **Watch key health.** Each device has 1,024 signatures per key set. Rotate when fewer than 64 are left; the last 4 are kept for the rotation itself.
+
+Where to run it:
+
+* **Desktop:** the Chrome extension in `app/dist-ext` (`npm run build:extension`, then load it unpacked or publish it). Its storage is private to the extension and survives clearing browsing data.
+* **Mobile:** open the site and use *Add to Home Screen*. Installed, the storage is not evicted.
 
 Run it locally:
 
 ```sh
 cd sdk && npm ci && cd ../app && npm ci
-cp .env.example .env.local   # set RELAYER_PRIVATE_KEY to a key holding a little APE
+cp .env.example .env.local   # set RELAYER_PRIVATE_KEY to a dedicated key holding a little APE
 npm run dev
 ```
 
 ### The relayer
 
-No public ERC 4337 bundler serves ApeChain yet, so `app/relayer` is a small one. It pays gas for `handleOps` up front and the EntryPoint refunds it from the user's account, so it only needs a small float. It can delay or refuse operations but it can never move funds, because every operation is authorised by the account's XMSS key. It only relays genuine Quanta accounts and simulates each operation right before sending. Point `VITE_RELAYER_URL` at any standard bundler to replace it.
+No public ERC 4337 bundler serves ApeChain yet, so `app/relayer` is a small one, deployed with the wallet as a Cloudflare Worker (`app/worker`, `npm run deploy`). It pays gas for `handleOps` up front and the EntryPoint refunds it from the user's account, so its key only holds a small float. It can delay or refuse operations but it can never move funds, because every operation is authorised by one of the account's hash based keys.
 
-Deploy the app on Vercel with `app/` as the root directory and `RELAYER_PRIVATE_KEY` set in the project environment.
+All relayer and device link state lives in one Durable Object, so the per account lock, the submission queue and the link mailbox are consistent across the whole deployment. A Cloudflare rate limit sits in front. The relayer key is a Worker secret (`wrangler secret put RELAYER_PRIVATE_KEY`).
 
 ## Why hash based signatures
 
@@ -54,34 +62,35 @@ The price is state: each one time key may sign exactly once. Quanta is built aro
 ## How it works
 
 ```
-master secret ──► epoch key tree (2^h Winternitz keys, w = 16)
-                         │
-                         ▼
-                    Merkle root  ──► stored in QuantaAccount
-
-sign(userOpHash) = WOTS signature of leaf i  +  Merkle auth path
-validateUserOp   = recompute root, check i >= nextLeaf, set nextLeaf = i + 1
+recovery phrase ──► recovery key tree ─────────► slot 0   (address commits to it)
+device secret A ──► device key tree   ─────────► slot 1   ┐
+device secret B ──► device key tree   ─────────► slot 2   ├─ QuantaAccount, one counter each
+                                                          ┘
+sign(userOpHash) = slot + WOTS signature of leaf i + Merkle auth path
+validateUserOp   = recompute that slot's root, check i >= nextLeaf, set nextLeaf = i + 1
 ```
 
-* **One time keys are enforced on chain.** The account stores `nextLeaf` and rejects any leaf at or below the last accepted one. Skipping leaves is allowed, reusing them is not.
-* **Signers persist before they sign.** The SDK `Signer` writes the next leaf counter to durable storage before it releases a signature. A crash can waste a leaf, never reuse one.
-* **Rotation without rollback.** `rotateKey` installs a fresh tree through a signed user operation. Every root the account has used is remembered, so an old tree can never come back.
-* **Key sets never overlap.** Seeds are derived from master, chain id, height and epoch, so trees for another chain or height share no one time key. The account remembers every public seed it has used, and the factory has no salt, so one key set has exactly one account and one leaf counter per chain. Never rotate to an epoch you have used before; the wallet enforces this, and if you drive the SDK yourself you have to.
-* **Tweaked hashing.** Every keccak call includes the public seed and its exact position (leaf, chain, step, tree level), which blocks multi target attacks.
+* **One counter per signer.** Each slot has its own key tree and its own on chain `nextLeaf`. Devices never draw from a shared pool of one time keys, so there is nothing to coordinate between them and no server to trust for it.
+* **One time keys are enforced on chain.** Within a slot the account rejects any leaf at or below the last accepted one. Skipping leaves is allowed, reusing them is not.
+* **Losing storage is losing a device, never reusing a key.** A device's secret and its counter live in the same storage. If that storage disappears the device simply can not sign; remove its slot.
+* **The phrase is a recovery key, not a hot key.** It is only held, encrypted, until setup lands. Restoring rotates the recovery key, so each recovery tree signs at most twice.
+* **No key set comes back.** Seeds are derived from secret, chain id, height and epoch. The account remembers every public seed it has used in any slot, and the factory has no salt, so one key set has exactly one account and one counter per chain.
+* **Tweaked hashing.** Every keccak call includes the public seed and its exact position (leaf, chain, step, tree level), and the message digest binds the root, which blocks multi target attacks.
 * **Small surface.** No proxy, no upgrade path, no modules, no ERC 1271. The code you audit is the code that runs.
 
-Validation costs roughly 190k gas, plus about 2.2k calldata bytes for the signature.
+Validation costs roughly 205k gas, plus about 2.7k calldata bytes for the signature.
 
 ## Repository layout
 
 | Path | What it is |
 | --- | --- |
 | `src/XMSS.sol` | Winternitz plus Merkle verifier |
-| `src/QuantaAccount.sol` | The ERC 4337 account |
+| `src/QuantaAccount.sol` | The ERC 4337 account, one key slot per device |
 | `src/QuantaFactory.sol` | CREATE2 factory used as the initCode factory |
 | `sdk/` | TypeScript key generation, signing and the stateful `Signer` |
 | `native/` | Rust `quanta-keygen`, parallel key tree derivation for large trees |
-| `app/` | Browser wallet and the relayer that submits its operations |
+| `app/` | The wallet (web, installable on mobile, and the Chrome extension) |
+| `app/worker`, `app/relayer` | Cloudflare Worker: relayer and device link mailbox |
 | `test/vectors/` | Signatures produced by the SDK and verified by the Solidity tests |
 
 ## Building and testing
@@ -111,7 +120,7 @@ const signer = new Signer(tree, nextLeafFromDisk, async (next) => {
   await durablyStore(next); // must hit disk before resolving
 });
 
-userOp.signature = await signer.sign(userOpHash);
+userOp.signature = await signer.sign(userOpHash, slot); // the account slot this key is installed in
 ```
 
 ### Large key trees
@@ -136,8 +145,8 @@ Deploy through `QuantaFactory.createAccount(root, pkSeed, height)` and point you
 ## Known limitations
 
 * Key generation in the browser is still JavaScript only. A WASM build of `native/` is the obvious next step.
-* The master secret has to be backed up, and after a restore the signer needs a safe starting leaf. See SECURITY.md.
-* No social recovery yet. Any recovery path has to be post quantum too, and that design is still open.
+* Two restores from the same phrase started at the same moment could pick the same recovery leaf (about 1 in 500). Restore only when your devices are gone.
+* Every device is equally powerful. Per device limits or approvals are not built yet.
 * Contract deployment and bundler submission still pass through ECDSA EOAs you do not control. Those can not move your funds, but they can censor.
 * The wallet only sends APE for now. Tokens, NFTs and dapp connections are next.
 

@@ -12,10 +12,12 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 
 | Chain | Contract | Address |
 | --- | --- | --- |
-| ApeChain (33139) | QuantaFactory | [`0x73D026d5670FdB2000e495BeD499b2BaE08b271C`](https://apescan.io/address/0x73D026d5670FdB2000e495BeD499b2BaE08b271C) |
+| ApeChain (33139) | QuantaFactory v2 | [`0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`](https://apescan.io/address/0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
-Source is verified on [Sourcify](https://repo.sourcify.dev/33139/0x73D026d5670FdB2000e495BeD499b2BaE08b271C). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
+Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
+
+The v1 factory at `0x73D026d5670FdB2000e495BeD499b2BaE08b271C` is retired. Accounts it created keep working on chain, but the current wallet does not open them. v2 came out of an internal review: key derivation now binds chain id and tree height, signatures bind the root, the account refuses reused public seeds and non canonical signature encodings, and the factory has no salt.
 
 ## Using the wallet
 
@@ -64,7 +66,7 @@ validateUserOp   = recompute root, check i >= nextLeaf, set nextLeaf = i + 1
 * **One time keys are enforced on chain.** The account stores `nextLeaf` and rejects any leaf at or below the last accepted one. Skipping leaves is allowed, reusing them is not.
 * **Signers persist before they sign.** The SDK `Signer` writes the next leaf counter to durable storage before it releases a signature. A crash can waste a leaf, never reuse one.
 * **Rotation without rollback.** `rotateKey` installs a fresh tree through a signed user operation. Every root the account has used is remembered, so an old tree can never come back.
-* **Never reuse an epoch.** One time keys are derived from the master secret, the epoch and the leaf index only. Two trees with the same epoch but different heights have different roots, so the contract accepts both, yet they share every one time key. Always rotate to an epoch you have never used, with the same master on one chain. The wallet enforces this; if you drive the SDK yourself, you have to.
+* **Key sets never overlap.** Seeds are derived from master, chain id, height and epoch, so trees for another chain or height share no one time key. The account remembers every public seed it has used, and the factory has no salt, so one key set has exactly one account and one leaf counter per chain. Never rotate to an epoch you have used before; the wallet enforces this, and if you drive the SDK yourself you have to.
 * **Tweaked hashing.** Every keccak call includes the public seed and its exact position (leaf, chain, step, tree level), which blocks multi target attacks.
 * **Small surface.** No proxy, no upgrade path, no modules, no ERC 1271. The code you audit is the code that runs.
 
@@ -103,7 +105,7 @@ npm run vectors   # regenerate cross implementation vectors
 import { deriveKeyTree, Signer } from '@quanta/sdk';
 
 // 32 bytes from a CSPRNG, backed up like a seed phrase.
-const tree = deriveKeyTree(master, /* epoch */ 0, /* height */ 10); // 1024 signatures
+const tree = deriveKeyTree(master, { chainId: 33139, epoch: 0, height: 10 }); // 1024 signatures
 
 const signer = new Signer(tree, nextLeafFromDisk, async (next) => {
   await durablyStore(next); // must hit disk before resolving
@@ -118,18 +120,18 @@ Height 10 takes about 5 seconds in JavaScript, height 16 would take minutes. The
 
 ```sh
 cd native && cargo build --release
-./target/release/quanta-keygen 0 16 leaves.bin < master.hex
+./target/release/quanta-keygen 33139 0 16 leaves.bin < master.hex   # chain id, epoch, height
 ```
 
 The master secret is read from stdin so it stays out of shell history and process listings. Only public leaves are written. Load them in the SDK:
 
 ```ts
-const tree = loadKeyTree(master, 0, 16, readFileSync('leaves.bin'));
+const tree = loadKeyTree(master, { chainId: 33139, epoch: 0, height: 16 }, readFileSync('leaves.bin'));
 ```
 
 `loadKeyTree` recomputes the first, last and a random sample of leaves in JavaScript and refuses the file if any of them differ.
 
-Deploy through `QuantaFactory.createAccount(root, pkSeed, height, salt)` and point your bundler at the EntryPoint the factory was built with (v0.7 or v0.8).
+Deploy through `QuantaFactory.createAccount(root, pkSeed, height)` and point your bundler at the EntryPoint the factory was built with (v0.7 or v0.8).
 
 ## Known limitations
 

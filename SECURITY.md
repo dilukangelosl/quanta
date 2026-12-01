@@ -30,7 +30,8 @@ Funds and permissions held by a `QuantaAccount`.
 
 1. **Only the key tree authorises.** `execute`, `executeBatch` and `validateUserOp` only accept calls from the EntryPoint, and the EntryPoint only executes after `validateUserOp` returned success for a valid XMSS signature over the user operation hash.
 2. **No on chain leaf reuse.** A leaf is accepted at most once per root. `nextLeaf` only moves forward and is written in the validation phase, so it sticks even if execution reverts.
-3. **No root reuse.** `usedRoots` stops a retired tree from being reinstalled with its counter reset.
+3. **No key set reuse.** `usedSeeds` stops a retired key set from being reinstalled with its counter reset, under any root or height. Seeds are derived from master, chain id, height and epoch, the same inputs as the one time keys.
+6. **Canonical signatures.** Only the canonical encoding of a signature is accepted; anything padded or malformed returns `SIG_VALIDATION_FAILED` instead of reverting. The root is bound into the Winternitz digest, so a signature never verifies against another tree.
 4. **Counterfactual address binding.** The key is part of the CREATE2 init code hash, so nobody can deploy a different key at your predicted address.
 5. **Signature binding.** The user operation hash covers chain id, EntryPoint and nonce. The Winternitz digest additionally binds the public seed and leaf index.
 
@@ -41,15 +42,15 @@ Funds and permissions held by a `QuantaAccount`.
 * `Signer` advances and persists the counter before it returns a signature.
 * Never run two signers on the same tree from separate state, for example two devices restored from the same backup.
 * After restoring from backup, start at `account.nextLeaf()` plus a generous margin, or better, rotate to a fresh epoch as the first action.
-* Never reuse an epoch, even with a different tree height: the one time keys depend on master, epoch and leaf only, and `usedRoots` can not see that two different roots share them.
-* Use one master on one chain. The same key deployed under another salt or on another chain has its own `nextLeaf`, and a signer that tracks only one of them will reuse leaves on the other.
+* Never reuse a (chain id, height, epoch) triple. In v1 the one time keys ignored height and chain, so a rotation to the same epoch at another height reopened used keys; v2 binds both into the derivation and the account refuses a used public seed.
+* The factory has no salt, so a key set has one account per chain. Chain id is part of the derivation, so the same master gives unrelated keys and addresses on other chains.
 * Never restore a VM snapshot or disk image of a signing device.
 
 **Collision on the message digest.** The Winternitz digest is 256 bits, so generic quantum collision search costs about 2^85. This matches SPHINCS+ level 1 style parameters and is not a practical concern, but it is the weakest number in the design.
 
 **Key exhaustion.** A tree of height h signs 2^h times. Rotate well before `remainingSignatures()` hits zero, because the rotation itself needs a signature.
 
-**Liveness.** Bundlers, builders and the deployer of the factory are ECDSA keys. A quantum attacker controlling them can delay or censor your operations but can not move funds.
+**Liveness.** Bundlers, builders and the deployer of the factory are ECDSA keys. A quantum attacker controlling them can delay or censor your operations but can not move funds. Anyone can deploy your account just before your first operation, which makes that one operation fail (AA10). Nothing is lost beyond a burned leaf, and the next attempt is built without the deploy step.
 
 **Paymasters and modules.** Anything you add that holds authority (session keys, guardians, plugins) must also be post quantum or it becomes the weakest link.
 

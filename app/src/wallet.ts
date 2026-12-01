@@ -42,7 +42,7 @@ import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bi
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyId, type KeyTree } from '@quanta/sdk';
 import { FACTORY, accountAbi, accountAddress, factoryAbi } from './contracts.ts';
-import { commitment, confirmCode, newSecret, normalizeCode, parseLinkCode, type DeviceKey } from './pairing.ts';
+import { commitment, confirmCode, linkCode, newSecret, normalizeCode, parseLinkCode, type DeviceKey } from './pairing.ts';
 
 export const HEIGHT = 10; // 1024 signatures per device key tree
 /** The recovery tree is taller so restores have more leaves to pick from. */
@@ -58,6 +58,7 @@ const SEND_LIMIT = (1 << HEIGHT) - RESERVE;
 // leaves (about 1 in 4,000 for a pair at height 12). Each restore also
 // rotates the recovery key, so a recovery tree signs at most twice in its life.
 const RESTORE_MARGIN = 32;
+const MAX_OFFERS = 4;
 const MAX_EPOCH_SEARCH = 4096;
 const PBKDF2_ITERATIONS = 600_000;
 const API = import.meta.env.VITE_API_BASE || '';
@@ -70,6 +71,8 @@ const MAX_PVG = 250_000n;
 const MAX_VGL_DEPLOYED = 400_000n;
 const MAX_VGL_WITH_DEPLOY = 2_600_000n;
 const MAX_CGL = 3_000_000n;
+// ApeChain's base fee has sat near 100 gwei; anything far above is a lying RPC.
+const MAX_FEE_PER_GAS = 500_000_000_000n;
 
 const EXECUTE = toFunctionSelector(
   'executeUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32)',
@@ -77,6 +80,8 @@ const EXECUTE = toFunctionSelector(
 const CALLS = parseAbiParameters('(address target, uint256 value, bytes data)[]');
 
 export const publicClient = createPublicClient({ chain: apeChain, transport: http() });
+/** An independent provider, consulted before anything irreversible (wiping the phrase). */
+const crossCheck = createPublicClient({ chain: apeChain, transport: http('https://apechain.drpc.org') });
 const bundler = createBundlerClient({
   client: publicClient,
   transport: http(`${API}/api/relay`),
@@ -99,10 +104,10 @@ interface Setup {
   /** Recovery tree that signs the setup operation. */
   epoch: number;
   leaves: string;
-  /** Leaf the setup operation signs with. */
+  /** First leaf the setup operations sign with. */
   leaf: number;
-  /** Restore only: rotate the recovery key to this and remove every device. */
-  rotateTo?: DeviceKey;
+  /** Restore: remove every device, then rotate the recovery key and add this device. */
+  restore: boolean;
 }
 
 interface Stored {
@@ -138,7 +143,7 @@ export interface Session {
   recovery: DeviceKey;
   /** Ciphertext of this device's vault: identifies the stored wallet across tabs. */
   vaultId: string;
-  setup?: { master: Uint8Array; tree: KeyTree; leaf: number; rotateTo?: DeviceKey };
+  setup?: { master: Uint8Array; tree: KeyTree; epoch: number; leaf: number; restore: boolean };
 }
 
 export interface Device {
@@ -146,6 +151,8 @@ export interface Device {
   root: Hex;
   pkSeed: Hex;
   nextLeaf: number;
+  /** Unix seconds before which the key can not sign (a newly linked device). */
+  activeAfter: number;
 }
 
 function b64(b: Uint8Array) {
@@ -335,21 +342,22 @@ const isDeployed = async (address: Address) => {
   return !!code && code !== '0x';
 };
 
-const readKey = (address: Address, slot: number) =>
-  publicClient.readContract({ address, abi: accountAbi, functionName: 'keys', args: [BigInt(slot)] });
+const readKey = (address: Address, slot: number, client = publicClient) =>
+  client.readContract({ address, abi: accountAbi, functionName: 'keys', args: [BigInt(slot)] });
 
 export async function devices(address: Address): Promise<Device[]> {
   if (!(await isDeployed(address))) return [];
   const all = await Promise.all(Array.from({ length: MAX_SLOTS }, (_, slot) => readKey(address, slot)));
   return all
-    .map(([root, pkSeed, nextLeaf], slot) => ({ slot, root, pkSeed, nextLeaf }))
+    .map(([root, pkSeed, nextLeaf, , activeAfter], slot) => ({ slot, root, pkSeed, nextLeaf, activeAfter }))
     .filter((d) => BigInt(d.root) !== 0n);
 }
 
+/** A random free device slot, or null. Random so concurrent links rarely collide. */
 async function freeSlot(address: Address) {
   const used = new Set((await devices(address)).map((d) => d.slot));
-  for (let s = 1; s < MAX_SLOTS; s++) if (!used.has(s)) return s;
-  return null;
+  const free = Array.from({ length: MAX_SLOTS - 1 }, (_, i) => i + 1).filter((s) => !used.has(s));
+  return free.length ? free[randomBelow(free.length)] : null;
 }
 
 const accountNonce = (address: Address, slot: number) =>
@@ -376,7 +384,6 @@ async function setUp(mnemonic: string, password: string, restore: boolean): Prom
   let rec = rec0;
   let recEpoch = 0;
   let leaf = 0;
-  let rotateTo: DeviceKey | undefined;
   if (restore) {
     let next = 0;
     if (await isDeployed(address)) {
@@ -391,9 +398,6 @@ async function setUp(mnemonic: string, password: string, restore: boolean): Prom
     const hi = 1 << RECOVERY_HEIGHT;
     if (hi - lo < 256) throw new Error('The recovery key is nearly used up. Restore is not safe; contact support.');
     leaf = lo + randomBelow(hi - lo);
-    const next0 = await tree(master, recEpoch + 1, RECOVERY_HEIGHT);
-    rotateTo = pub(next0.tree);
-    next0.tree.skSeed.fill(0);
   }
   if (rec !== rec0) rec0.tree.skSeed.fill(0);
 
@@ -406,7 +410,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean): Prom
     epoch: 0,
     leaves: b64(device.leaves),
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
-    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, rotateTo },
+    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, restore },
   };
   // Everything that can fail is done; only now replace what is stored.
   await withSigner(async () => {
@@ -422,7 +426,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean): Prom
     secret: device.secret,
     recovery,
     vaultId: stored.vault.ct,
-    setup: { master, tree: rec.tree, leaf, rotateTo },
+    setup: { master, tree: rec.tree, epoch: recEpoch, leaf, restore },
   };
 }
 
@@ -431,13 +435,13 @@ async function setUp(mnemonic: string, password: string, restore: boolean): Prom
 /** New device side: publish the public key and get the code to show. */
 export async function requestLink(device: NewDevice) {
   const key = pub(device.tree);
-  const c = commitment(apeChain.id, key);
   const secret = newSecret();
-  const res = await fetch(`${API}/api/pair`, { method: 'POST', headers: json, body: JSON.stringify(key) });
+  const c = commitment(secret, apeChain.id, key);
+  const res = await fetch(`${API}/api/pair`, { method: 'POST', headers: json, body: JSON.stringify({ code: c, key }) });
   const body = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
-  if (!res.ok || body.code !== c) throw new Error(body.error || 'Link server returned an unexpected code');
-  // The secret half of the code is shown to the user and never sent anywhere.
-  return { code: c + secret, commitment: c, secret };
+  if (!res.ok || body.code !== c) throw new Error(body.error || 'Link server returned an unexpected answer');
+  // The secret part of the code is shown to the user and never sent anywhere.
+  return { code: linkCode(c, secret), commitment: c, secret };
 }
 
 export interface LinkOffer {
@@ -446,28 +450,37 @@ export interface LinkOffer {
   recovery: DeviceKey;
 }
 
-/** New device side: offers posted for our code so far (untrusted). */
+/** New device side: offers posted for our code so far (untrusted, at most four). */
 export async function pollLink(commitmentCode: string): Promise<LinkOffer[]> {
   const res = await fetch(`${API}/api/pair/${commitmentCode}`);
   if (!res.ok) return [];
-  return ((await res.json()) as { offers?: LinkOffer[] }).offers ?? [];
+  const offers = ((await res.json().catch(() => ({}))) as { offers?: unknown }).offers;
+  return Array.isArray(offers) ? (offers.slice(0, MAX_OFFERS) as LinkOffer[]) : [];
 }
 
 /**
- * New device side: keep the one offer whose confirm code matches what the
+ * New device side: keep only an offer whose confirm code matches what the
  * user typed (computed by the approving device with the secret the server
- * never saw), then check the account address and the chain.
+ * never saw) and that passes every other check: the address follows from the
+ * recovery key, and the chain has our key in that slot.
  */
 export async function finishLink(device: NewDevice, secret: string, offers: LinkOffer[], typedConfirm: string, password: string): Promise<Session> {
   const key = pub(device.tree);
   const typed = normalizeCode(typedConfirm);
-  const offer = offers.find((o) => confirmCode(secret, o.address, o.slot, key) === typed);
-  if (!offer) throw new Error('That code does not match. Check it on your other device.');
-  if (offer.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(offer.recovery.root, offer.recovery.pkSeed, RECOVERY_HEIGHT), offer.address)) {
-    throw new Error('Link data is inconsistent. Start again.');
+  let offer: LinkOffer | undefined;
+  for (const o of offers.slice(0, MAX_OFFERS)) {
+    try {
+      if (confirmCode(secret, o.address, o.slot, key, o.recovery) !== typed) continue;
+      if (o.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(o.recovery.root, o.recovery.pkSeed, RECOVERY_HEIGHT), o.address)) continue;
+      const [root, pkSeed] = await readKey(o.address, o.slot);
+      if (!same(root, key.root) || !same(pkSeed, key.pkSeed)) continue;
+      offer = o;
+      break;
+    } catch {
+      // malformed offer from the server: skip it
+    }
   }
-  const [root, pkSeed] = await readKey(offer.address, offer.slot);
-  if (!same(root, key.root) || !same(pkSeed, key.pkSeed)) throw new Error('This device is not registered on that account yet.');
+  if (!offer) throw new Error('That code does not match. Check it on your other device, or wait a moment and try again.');
 
   const id = { address: offer.address, recovery: offer.recovery };
   const stored: Stored = {
@@ -486,20 +499,21 @@ export async function finishLink(device: NewDevice, secret: string, offers: Link
 /** Existing device side: register the device behind a 20 character link code. Returns the confirm code to show. */
 export async function linkDevice(session: Session, typedCode: string) {
   const parsed = parseLinkCode(typedCode);
-  if (!parsed) throw new Error('Enter all 20 characters of the code shown on the new device.');
+  if (!parsed) throw new Error('That code is incomplete or has a typo. Check all 20 characters on the new device.');
   const res = await fetch(`${API}/api/pair/${parsed.commitment}`);
   if (!res.ok) throw new Error('No device is waiting with that code. Codes expire after 15 minutes.');
-  const { key } = (await res.json()) as { key: DeviceKey };
-  if (commitment(apeChain.id, key) !== parsed.commitment || key.height !== HEIGHT) {
+  const { key, offers } = (await res.json()) as { key: DeviceKey; offers?: unknown[] };
+  if (commitment(parsed.secret, apeChain.id, key) !== parsed.commitment || key.height !== HEIGHT) {
     throw new Error('Link server returned a key that does not match the code.');
   }
+  if ((offers?.length ?? 0) >= MAX_OFFERS) throw new Error('This code can not take more approvals. Start again on the new device.');
   const slot = await freeSlot(session.address);
   if (slot === null) throw new Error('All 15 device slots are in use. Remove a device first.');
   await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'), { kind: 'link' });
   const offer: LinkOffer = { address: session.address, slot, recovery: session.recovery };
   const posted = await fetch(`${API}/api/pair/${parsed.commitment}`, { method: 'POST', headers: json, body: JSON.stringify(offer) });
   if (!posted.ok) throw new Error('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
-  return confirmCode(parsed.secret, session.address, slot, key);
+  return confirmCode(parsed.secret, session.address, slot, key, session.recovery);
 }
 
 // ---------- unlock and sync ----------
@@ -522,15 +536,15 @@ export async function unlock(password: string): Promise<Session> {
   };
   if (s.setup) {
     const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
-    const { leaf, rotateTo } = s.setup;
-    session.setup = { master, tree: loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4), leaf, rotateTo };
+    const { leaf, restore, epoch } = s.setup;
+    session.setup = { master, tree: loadKeyTree(master, keyId(epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4), epoch, leaf, restore };
   }
   return session;
 }
 
 const tampered = () => new Error('Wallet data on this device was modified. Restore from your recovery phrase.');
 
-export type Status = 'setup' | 'active' | 'removed';
+export type Status = 'setup' | 'pending' | 'active' | 'removed';
 
 /**
  * Reconcile with the chain: find this device's slot, follow a rotation of its
@@ -559,21 +573,39 @@ export async function sync(session: Session): Promise<{ session: Session; status
     session = { ...session, slot: own.slot };
   }
 
-  if (session.setup) {
-    await reconcile(session).catch(() => {});
-    const landed = (await activity()).some((a) => a.kind === 'setup' && a.status === 'success' && a.txHash);
-    if (landed) {
-      await update(session, (s) => delete s.setup);
-      session.setup.master.fill(0);
-      session.setup.tree.skSeed.fill(0);
-      session = { ...session, setup: undefined };
-    }
+  if (session.setup && (await setupLanded(session, own))) {
+    await update(session, (s) => delete s.setup);
+    session.setup.master.fill(0);
+    session.setup.tree.skSeed.fill(0);
+    session = { ...session, setup: undefined };
   }
 
   const { address } = session;
   const seed = bytesToHex(session.tree.pkSeed);
-  await withSigner(() => raiseFloor(address, seed, own.nextLeaf));
-  return { session, status: 'active' };
+  // A counter beyond the tree size can only come from a lying RPC; ignore it.
+  if (own.nextLeaf <= 1 << HEIGHT) await withSigner(() => raiseFloor(address, seed, own.nextLeaf));
+  return { session, status: own.activeAfter * 1000 > Date.now() ? 'pending' : 'active' };
+}
+
+/**
+ * Has the setup really landed? Create: our key sits in a slot. Restore: also
+ * the recovery key moved off the tree we sign with. Both providers must agree
+ * before the phrase is wiped, since that can not be undone.
+ */
+async function setupLanded(session: Session, own: Device) {
+  const setup = session.setup!;
+  const checks = [publicClient, crossCheck].map(async (client) => {
+    const [root, pkSeed] = await readKey(session.address, own.slot, client);
+    if (!same(root, own.root) || !same(pkSeed, own.pkSeed)) return false;
+    if (!setup.restore) return true;
+    const [, recSeed] = await readKey(session.address, 0, client);
+    return !same(recSeed, bytesToHex(setup.tree.pkSeed));
+  });
+  try {
+    return (await Promise.all(checks)).every(Boolean);
+  } catch {
+    return false;
+  }
 }
 
 /** Epoch of this device's secret that produced `pkSeed`, looking a few rotations ahead, or -1. */
@@ -591,12 +623,13 @@ export function lock(session: Session) {
 
 // ---------- account ----------
 
-function checkGas(op: Pick<UserOperation<'0.7'>, 'preVerificationGas' | 'verificationGasLimit' | 'callGasLimit' | 'factory' | 'paymaster'>) {
+function checkGas(op: Pick<UserOperation<'0.7'>, 'preVerificationGas' | 'verificationGasLimit' | 'callGasLimit' | 'factory' | 'paymaster' | 'maxFeePerGas'>) {
   if (
     op.paymaster ||
     op.preVerificationGas > MAX_PVG ||
     op.verificationGasLimit > (op.factory ? MAX_VGL_WITH_DEPLOY : MAX_VGL_DEPLOYED) ||
-    op.callGasLimit > MAX_CGL
+    op.callGasLimit > MAX_CGL ||
+    op.maxFeePerGas > MAX_FEE_PER_GAS
   ) {
     throw new Error('The relayer asked for an unusually high fee. Nothing was signed.');
   }
@@ -660,6 +693,8 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
         if (!now || !same(now.address, session.address) || now.vault.ct !== session.vaultId || (!recovery && (now.epoch !== session.epoch || now.slot !== slot))) {
           throw new Error('Wallet changed in another tab. Reload to continue.');
         }
+        // The recovery key only signs while setup is still pending in storage.
+        if (recovery && (!now.setup || now.setup.epoch !== session.setup!.epoch)) throw new Error('Setup is already complete. Reload to continue.');
         if (recovery) await raiseFloor(session.address, seed, session.setup!.leaf);
         const n = await getFloor(session.address, seed);
         if (n >= (signer === 'device' ? SEND_LIMIT : 1 << t.height)) {
@@ -697,9 +732,18 @@ const forget = async (hash: Hex) => kvSet('activity', (await activity()).filter(
 function friendly(e: unknown): Error {
   const text = String((e as { details?: string }).details || (e as Error).message || e);
   if (text.includes('AA21')) return new Error('Not enough APE to cover the network fee.');
+  if (text.includes('AA22')) return new Error('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
   if (text.includes('AA25')) return new Error('Another transaction from this device is in flight. Try again shortly.');
   if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
   return e instanceof Error ? e : new Error(text);
+}
+
+/** A relayer answer that proves the operation was not broadcast. */
+function refused(e: unknown) {
+  const err = e as { code?: number; cause?: { code?: number }; details?: string; message?: string };
+  const code = err.code ?? err.cause?.code;
+  const text = String(err.details ?? err.message ?? '');
+  return code === -32602 || code === -32500 || code === -32601 || /already pending|relayer busy|rate limited/.test(text);
 }
 
 async function findOp(hash: Hex, fromBlock: bigint) {
@@ -765,7 +809,10 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
   const returned = await bundler
     .request({ method: 'eth_sendUserOperation', params: [formatUserOperationRequest({ ...op, signature }), entryPoint07Address] }, { retryCount: 0 })
     .catch(async (e) => {
-      await forget(userOpHash);
+      // Only a definite refusal means the operation can not land. Anything else
+      // (timeouts, network errors, an unclear relayer failure) stays pending and
+      // is settled from the chain by nonce, so a retry can never pay twice.
+      if (refused(e)) await forget(userOpHash);
       throw friendly(e);
     });
   if (!same(returned, userOpHash)) throw new Error('The relayer answered for a different operation. Check Activity.');
@@ -784,25 +831,56 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
 }
 
 /**
- * Finish setup: one operation signed by the recovery key. It deploys the
- * account if needed and registers this device; a restore also rotates the
- * recovery key and removes every other device first.
+ * Finish setup, signed by the recovery key.
+ * Create: one operation deploys the account and registers this device.
+ * Restore: first an operation that only removes every device. It carries no
+ * new key material, so a thief racing it in the same bundle has nothing to
+ * pre empt, and the relayer funds it atomically so a thief can not drain the
+ * fee first. Once no device is left, a second operation rotates the recovery
+ * key to an unused epoch and registers this device.
  */
 export async function finishSetup(session: Session): Promise<Session> {
   const setup = session.setup;
   if (!setup) return session;
   const k = pub(session.tree);
-  // A slot that is free right now, so an op from a removed device bundled
-  // after ours can never find its slot alive again (see executeUserOp).
-  const slot = (await freeSlot(session.address)) ?? 1;
-  const calls: Call[] = [];
-  if (setup.rotateTo) {
-    calls.push(selfCall('rotateKey', [setup.rotateTo.root, setup.rotateTo.pkSeed, RECOVERY_HEIGHT]));
-    calls.push(selfCall('resetDevices', []));
+  if (setup.restore) {
+    if ((await devices(session.address)).some((d) => d.slot !== 0)) {
+      await submit(await prepare(session, [selfCall('resetDevices', [])], 'recovery'), { kind: 'setup' });
+    }
+    const next = await nextRecoveryKey(session);
+    const slot = (await freeSlot(session.address)) ?? 1;
+    const calls = [selfCall('rotateKey', [next.root, next.pkSeed, RECOVERY_HEIGHT]), selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT])];
+    // The relayer releases its per account lock once it sees the reset mined,
+    // which can trail our own confirmation by a few seconds.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await submit(await prepare(session, calls, 'recovery'), { kind: 'setup' });
+        break;
+      } catch (e) {
+        if (attempt >= 5 || !/previous transaction/.test((e as Error).message)) throw e;
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+    }
+  } else {
+    const slot = (await freeSlot(session.address)) ?? 1;
+    await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT])], 'recovery'), { kind: 'setup' });
   }
-  calls.push(selfCall('addKey', [BigInt(slot), k.root, k.pkSeed, HEIGHT]));
-  await submit(await prepare(session, calls, 'recovery'), { kind: 'setup' });
   return (await sync(session)).session;
+}
+
+/** The first recovery epoch after the current one whose seed was never installed. */
+async function nextRecoveryKey(session: Session) {
+  const { master, epoch } = session.setup!;
+  for (let e = epoch + 1; e <= epoch + 32; e++) {
+    const seed = bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT)));
+    const deployed = await isDeployed(session.address);
+    if (deployed && (await publicClient.readContract({ address: session.address, abi: accountAbi, functionName: 'usedSeeds', args: [seed] }))) continue;
+    const t = await tree(master, e, RECOVERY_HEIGHT);
+    const k = pub(t.tree);
+    t.tree.skSeed.fill(0);
+    return k;
+  }
+  throw new Error('Could not find an unused recovery key');
 }
 
 export function prepareSend(session: Session, to: Address, value: bigint) {

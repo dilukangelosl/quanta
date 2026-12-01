@@ -468,6 +468,7 @@ function Home(props: {
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState('');
   const [left, setLeft] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const active = status === 'active' && !syncError;
 
   const refresh = useCallback(async () => {
@@ -477,6 +478,7 @@ function Home(props: {
     await W.reconcile(session).catch(() => {});
     setActs(await W.activity());
     setLeft(await W.remaining(session));
+    setNow(Date.now());
   }, [session]);
 
   useEffect(() => {
@@ -513,6 +515,19 @@ function Home(props: {
           </button>
         </div>
       )}
+      {status === 'pending' && !syncError && (
+        <div className="note">
+          <strong>This device is linked and waiting.</strong> New devices can sign 24 hours after they were approved,
+          so a device approved by mistake can be removed first. Until then, use your other device.
+        </div>
+      )}
+      {devs.some((d) => d.activeAfter * 1000 > now && d.slot !== session.slot) && (
+        <div className="note">
+          <strong>A new device was added to this account.</strong> It can sign from{' '}
+          {new Date(Math.max(...devs.map((d) => d.activeAfter)) * 1000).toLocaleString()}. If you did not approve it,
+          remove it under Devices now.
+        </div>
+      )}
       {status === 'removed' && !syncError && (
         <div className="note">
           <strong>This device is no longer on the account.</strong> It was removed, or setup never finished. Link it again
@@ -532,9 +547,9 @@ function Home(props: {
       </Card>
 
       {status === 'setup' && session.setup && (
-        <Card title={session.setup.rotateTo ? 'Finish restoring' : 'Activate this device'}>
+        <Card title={session.setup.restore ? 'Finish restoring' : 'Activate this device'}>
           <p className="muted small">
-            {session.setup.rotateTo
+            {session.setup.restore
               ? `One transaction signed with your recovery phrase registers this device, replaces the recovery key${
                   ' and removes every other device'
                 }.`
@@ -550,7 +565,7 @@ function Home(props: {
               })
             }
           >
-            {busy === 'setup' ? 'Activating' : session.setup.rotateTo ? 'Finish restore' : 'Activate'}
+            {busy === 'setup' ? 'Activating' : session.setup.restore ? 'Finish restore' : 'Activate'}
           </button>
         </Card>
       )}
@@ -569,6 +584,7 @@ function Home(props: {
         <DevicesCard
           session={session}
           devices={devs}
+          now={now}
           busy={busy}
           onBusy={(b) => setBusy(b ? 'link' : '')}
           onDone={refresh}
@@ -634,6 +650,7 @@ function Home(props: {
 function DevicesCard(props: {
   session: W.Session;
   devices: W.Device[];
+  now: number;
   busy: string;
   onBusy: (b: boolean) => void;
   onDone: () => void;
@@ -695,7 +712,11 @@ function DevicesCard(props: {
                 {d.slot === 0 ? 'Recovery phrase' : d.slot === props.session.slot ? 'This device' : `Device ${d.slot}`}
               </strong>
               <span className="muted small">
-                {d.slot === 0 ? 'Only for restoring, kept on paper' : `${d.nextLeaf} signatures used`}
+                {d.slot === 0
+                  ? 'Only for restoring, kept on paper'
+                  : d.activeAfter * 1000 > props.now
+                    ? `Waiting, can sign from ${new Date(d.activeAfter * 1000).toLocaleString()}`
+                    : `${d.nextLeaf} signatures used`}
               </span>
             </div>
             {d.slot !== 0 && d.slot !== props.session.slot && (
@@ -770,6 +791,7 @@ function SendCard(props: {
   const [amount, setAmount] = useState('');
   const [review, setReview] = useState<W.Prepared | null>(null);
   const [quoting, setQuoting] = useState(false);
+  const [password, setPassword] = useState('');
   const [status, setStatus] = useState<{ kind: 'error' | 'ok'; text: string; tx?: string } | null>(null);
   const [sending, setSending] = useState(false);
 
@@ -812,10 +834,12 @@ function SendCard(props: {
     props.onBusy(true);
     setStatus(null);
     try {
+      await W.verifyPassword(props.session, password);
       const tx = await W.send(review!, to as Address, value!);
       setStatus({ kind: 'ok', text: 'Sent', tx });
       setTo('');
       setAmount('');
+      setPassword('');
       setReview(null);
     } catch (e) {
       setStatus({ kind: 'error', text: (e as Error).message.slice(0, 240) });
@@ -855,11 +879,15 @@ function SendCard(props: {
             <dt>Network fee</dt>
             <dd>Up to {fmt(review.maxFee)} APE, unused part is refunded</dd>
           </dl>
+          <label>
+            Your password
+            <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          </label>
           <div className="row">
             <button className="secondary" disabled={sending} onClick={() => setReview(null)}>
               Edit
             </button>
-            <button disabled={sending} onClick={confirmSend}>
+            <button disabled={sending || !password} onClick={confirmSend}>
               {sending ? 'Signing and sending' : 'Confirm and send'}
             </button>
           </div>

@@ -116,7 +116,7 @@ const bundler = createBundlerClient({
     async estimateFeesPerGas() {
       const [a, b] = (await Promise.all([publicClient.getBlock(), crossCheck.getBlock()])).map((x) => x.baseFeePerGas ?? 0n);
       const [lo, hi] = a < b ? [a, b] : [b, a];
-      if (hi > (lo * 3n) / 2n + 1_000_000_000n) throw new Error('The two network providers disagree about fees. Try again shortly.');
+      if (hi > (lo * 3n) / 2n + 1_000_000_000n) throw new WalletError('The two network providers disagree about fees. Try again shortly.');
       // Bid from the higher one: the tolerance caps any overbid, and a low
       // liar can not leave a signed operation that never gets included.
       return { maxFeePerGas: (hi * 5n) / 4n, maxPriorityFeePerGas: 0n };
@@ -202,6 +202,9 @@ function b64(b: Uint8Array) {
   return btoa(s);
 }
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+/** Errors the wallet writes itself. Only these are ever shown: text from providers, the relayer or another wallet never is. */
+export class WalletError extends Error {}
+
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const normalize = (m: string) => m.trim().toLowerCase().split(/\s+/).join(' ');
 /** Key trees are bound to this chain, this factory and their height, see sdk KeyId. */
@@ -229,7 +232,7 @@ function idb() {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error('Close other Quanta tabs and reload.'));
+    req.onblocked = () => reject(new WalletError('Close other Quanta tabs and reload.'));
   }));
 }
 
@@ -238,7 +241,7 @@ async function tx<T>(store: 'floor' | 'kv', mode: IDBTransactionMode, fn: (s: ID
   const req = fn(t.objectStore(store));
   return new Promise((resolve, reject) => {
     t.oncomplete = () => resolve(req.result);
-    t.onerror = t.onabort = () => reject(t.error ?? new Error('Storage failed'));
+    t.onerror = t.onabort = () => reject(t.error ?? new WalletError('Storage failed'));
   });
 }
 
@@ -271,7 +274,7 @@ function update(session: Session, change: (s: Stored) => void) {
   return withSigner(async () => {
     const s = await load();
     if (!s || !same(s.address, session.address) || s.vault.ct !== session.vaultId) {
-      throw new Error('Wallet changed in another tab. Reload to continue.');
+      throw new WalletError('Wallet changed in another tab. Reload to continue.');
     }
     change(s);
     await save(s);
@@ -325,14 +328,14 @@ async function open(v: Sealed, password: string, aad: Uint8Array<ArrayBuffer>) {
     const key = await vaultKey(password, unb64(v.salt));
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(v.iv), additionalData: aad }, key, unb64(v.ct)));
   } catch {
-    throw new Error('Wrong password');
+    throw new WalletError('Wrong password');
   }
 }
 
 /** Re-check the password before sensitive actions (linking or removing devices). */
 export async function verifyPassword(session: Session, password: string) {
   const s = await load();
-  if (!s || s.vault.ct !== session.vaultId) throw new Error('Wallet changed in another tab. Reload to continue.');
+  if (!s || s.vault.ct !== session.vaultId) throw new WalletError('Wallet changed in another tab. Reload to continue.');
   (await open(s.vault, password, bindingOf(s, 'device'))).fill(0);
 }
 
@@ -351,7 +354,7 @@ async function keygen(secret: Uint8Array, id: KeyId): Promise<Uint8Array> {
       return new Promise<Uint8Array>((resolve, reject) => {
         const w = new Worker(new URL('./keygen.worker.ts', import.meta.url), { type: 'module' });
         w.onmessage = (e) => (resolve(e.data), w.terminate());
-        w.onerror = (e) => (reject(new Error(e.message)), w.terminate());
+        w.onerror = (e) => (reject(new WalletError(e.message)), w.terminate());
         const copy = secret.slice();
         w.postMessage({ master: copy, id, from, to }, [copy.buffer]); // transferred, not left behind
       });
@@ -395,7 +398,7 @@ const isDeployed = (address: Address) => deployedOn(publicClient, address);
 /** Deployment as both providers see it; refuses if they disagree. */
 async function deployedAgreed(address: Address) {
   const [a, b] = await Promise.all([deployedOn(publicClient, address), deployedOn(crossCheck, address)]);
-  if (a !== b) throw new Error('The two network providers disagree about this account. Try again later.');
+  if (a !== b) throw new WalletError('The two network providers disagree about this account. Try again later.');
   return a;
 }
 
@@ -456,9 +459,11 @@ const accountNonce = (address: Address, slot: number) =>
 export const walletId = async () => (await load())?.vault.ct ?? null;
 
 /** Save a new wallet only if the stored one is still the one the flow started with. */
-function replaceWallet(expected: string | null, write: () => Promise<void>) {
+function replaceWallet(expected: string | null, gen: number, write: () => Promise<void>) {
   return withSigner(async () => {
-    if (((await load())?.vault.ct ?? null) !== expected) throw new Error('Another tab changed this wallet. Reload and start again.');
+    // Locked while this flow ran: write nothing, so a "locked" answer never hides a replaced wallet.
+    if (locks !== gen) throw locked();
+    if (((await load())?.vault.ct ?? null) !== expected) throw new WalletError('Another tab changed this wallet. Reload and start again.');
     await write();
   });
 }
@@ -475,15 +480,23 @@ export function restoreWallet(mnemonic: string, password: string, expected: stri
 
 async function setUp(mnemonic: string, password: string, restore: boolean, expected: string | null, allowNew = false): Promise<Session> {
   const master = mnemonicToEntropy(normalize(mnemonic), wordlist);
+  const held = new Set<KeyTree>();
+  const gen = locks;
   try {
-    return await setUpFrom(master, password, restore, expected, allowNew);
+    return await setUpFrom(master, password, restore, expected, allowNew, held, gen);
   } finally {
-    master.fill(0); // also when setup fails or stops to ask the user something
+    // Also when setup fails, stops to ask the user something, or was locked.
+    master.fill(0);
+    for (const t of held) t.skSeed.fill(0);
+    for (const x of setupSecrets) if (x.master === master) setupSecrets.delete(x);
   }
 }
 
-async function setUpFrom(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew: boolean): Promise<Session> {
+async function setUpFrom(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew: boolean, held: Set<KeyTree>, gen: number): Promise<Session> {
+  // Registered so a lock wipes the phrase and these trees while setup runs.
+  const live = (t: KeyTree) => (held.add(t), setupSecrets.add({ master, tree: t }), t);
   const rec0 = await tree(master, 0, RECOVERY_HEIGHT);
+  live(rec0.tree);
   const recovery = pub(rec0.tree);
   const address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
 
@@ -498,7 +511,7 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     // empty account. Restoring one that was never activated needs a yes.
     if (!exists && !allowNew) {
       throw Object.assign(
-        new Error(`No activated account belongs to this phrase. It would restore ${address}. Check every word; if this is a wallet you created and never activated, confirm below.`),
+        new WalletError(`No activated account belongs to this phrase. It would restore ${address}. Check every word; if this is a wallet you created and never activated, confirm below.`),
         { noAccount: address },
       );
     }
@@ -506,11 +519,11 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
       const [root, pkSeed, nextLeaf] = await readKey(address, 0);
       // A restore picks its leaf from this counter, so both providers must agree on it.
       const [, otherSeed, otherNext] = await readKey(address, 0, crossCheck);
-      if (!same(otherSeed, pkSeed) || otherNext !== nextLeaf) throw new Error('The two network providers disagree about this account. Try again later.');
+      if (!same(otherSeed, pkSeed) || otherNext !== nextLeaf) throw new WalletError('The two network providers disagree about this account. Try again later.');
       recEpoch = findEpoch(master, pkSeed, RECOVERY_HEIGHT);
-      if (recEpoch < 0) throw new Error('This recovery phrase does not control this account');
-      if (recEpoch !== 0) rec = await tree(master, recEpoch, RECOVERY_HEIGHT);
-      if (!same(bytesToHex(rec.tree.root), root)) throw new Error('On chain recovery key does not match this phrase');
+      if (recEpoch < 0) throw new WalletError('This recovery phrase does not control this account');
+      if (recEpoch !== 0) (rec = await tree(master, recEpoch, RECOVERY_HEIGHT)), live(rec.tree);
+      if (!same(bytesToHex(rec.tree.root), root)) throw new WalletError('On chain recovery key does not match this phrase');
       next = nextLeaf;
     }
     chainNext = next;
@@ -522,7 +535,7 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     // restore that starts with none left may use it.
     const noDevices = next > 0 && (await devicesAgreed(address)).length === 0;
     const hi = Math.min(lo + RESTORE_WINDOW, (1 << RECOVERY_HEIGHT) - (noDevices ? 2 : RECOVERY_RESERVE));
-    if (hi - lo < 64) throw new Error('The recovery key is nearly used up. Restore is not safe; contact support.');
+    if (hi - lo < 64) throw new WalletError('The recovery key is nearly used up. Restore is not safe; contact support.');
     leaf = lo + randomBelow(hi - lo);
   }
   if (rec !== rec0) rec0.tree.skSeed.fill(0);
@@ -544,7 +557,7 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   // A restore after a crash: the recovery counter here may have lost its last write.
   await skipAfterCrash(address, null, [bytesToHex(rec.tree.pkSeed)]);
   const before = (await load())?.address;
-  await replaceWallet(expected, async () => {
+  await replaceWallet(expected, gen, async () => {
     await raiseFloor(address, bytesToHex(rec.tree.pkSeed), leaf);
     await save(stored);
   });
@@ -553,6 +566,8 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   // Sealed and stored: the plain phrase and the recovery tree's secret go now.
   master.fill(0);
   rec.tree.skSeed.fill(0);
+  for (const x of setupSecrets) if (x.master === master) setupSecrets.delete(x);
+  if (locks !== gen) throw (device.secret.fill(0), device.tree.skSeed.fill(0), savedButLocked());
   startHeartbeat();
   return {
     address,
@@ -576,8 +591,8 @@ export async function requestLink(device: NewDevice) {
   const mac = keyMac(secret, apeChain.id, key);
   const res = await fetch(`${API}/api/pair`, { method: 'POST', headers: json, body: JSON.stringify({ id, key, mac }) });
   const body = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
-  if (res.status === 429 || res.status === 503) throw new Error('The link server is busy. Wait a few minutes and try again.');
-  if (!res.ok || body.id !== id) throw new Error('The link server returned an unexpected answer. Try again.');
+  if (res.status === 429 || res.status === 503) throw new WalletError('The link server is busy. Wait a few minutes and try again.');
+  if (!res.ok || body.id !== id) throw new WalletError('The link server returned an unexpected answer. Try again.');
   // The secret is shown to the user and never sent anywhere.
   return { code: linkCode(secret), id, secret };
 }
@@ -600,7 +615,7 @@ export async function pollLink(id: string, device: NewDevice, secret: string): P
   const body = (await res.json().catch(() => ({}))) as { key?: DeviceKey; mac?: Hex; offers?: unknown };
   const key = pub(device.tree);
   if (!body.key || !same(body.key.root, key.root) || !same(body.key.pkSeed, key.pkSeed) || !body.mac || !same(body.mac, keyMac(secret, apeChain.id, key))) {
-    throw new Error('The link server no longer holds this device\'s key. Do not approve this code; if you already did, remove that device on your other device now.');
+    throw new WalletError('The link server no longer holds this device\'s key. Do not approve this code; if you already did, remove that device on your other device now.');
   }
   return Array.isArray(body.offers) ? (body.offers.slice(0, MAX_OFFERS) as LinkOffer[]) : [];
 }
@@ -631,22 +646,23 @@ export async function checkLink(device: NewDevice, secret: string, offers: LinkO
     }
   });
   if (matching.length === 0) {
-    throw new Error('That code does not match. Check it on your other device. If it keeps failing, remove the device you just approved there and start again.');
+    throw new WalletError('That code does not match. Check it on your other device. If it keeps failing, remove the device you just approved there and start again.');
   }
-  if (matching.length > 1) throw new Error('More than one approval matched. Someone may have seen your code: start again with a new one.');
+  if (matching.length > 1) throw new WalletError('More than one approval matched. Someone may have seen your code: start again with a new one.');
   const offer = { ...matching[0], address: getAddress(matching[0].address) };
   if (offer.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(offer.recovery.root, offer.recovery.pkSeed, RECOVERY_HEIGHT), offer.address)) {
-    throw new Error('Link data is inconsistent. Start again.');
+    throw new WalletError('Link data is inconsistent. Start again.');
   }
   for (const client of [publicClient, crossCheck]) {
     const [root, pkSeed] = await readKey(offer.address, offer.slot, client);
-    if (!same(root, key.root) || !same(pkSeed, key.pkSeed)) throw new Error('This device is not registered on that account yet.');
+    if (!same(root, key.root) || !same(pkSeed, key.pkSeed)) throw new WalletError('This device is not registered on that account yet.');
   }
   return offer;
 }
 
 /** New device side, after the user confirmed the account address matches the other device: save. */
 export async function saveLink(device: NewDevice, offer: LinkOffer, password: string, expected: string | null): Promise<Session> {
+  const gen = locks;
   const id = { address: offer.address, recovery: offer.recovery };
   const stored: Stored = {
     v: 4,
@@ -657,10 +673,11 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
   };
   const before = (await load())?.address;
-  await replaceWallet(expected, async () => {
+  await replaceWallet(expected, gen, async () => {
     await save(stored);
   });
   if (!before || !same(before, offer.address)) await kvSet('activity', []);
+  if (locks !== gen) throw savedButLocked();
   startHeartbeat();
   return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
 }
@@ -676,18 +693,18 @@ export interface PendingLink {
 /** Existing device side, step 1: fetch and check the key behind a 20 character code. */
 export async function fetchLink(typedCode: string): Promise<PendingLink> {
   const secret = parseLinkCode(typedCode);
-  if (!secret) throw new Error('That code is incomplete or has a typo. Check all 20 characters on the new device.');
+  if (!secret) throw new WalletError('That code is incomplete or has a typo. Check all 20 characters on the new device.');
   const id = mailboxId(secret);
   const res = await fetch(`${API}/api/pair/${id}`, { headers: { 'x-quanta': '1' } });
-  if (!res.ok) throw new Error('No device is waiting with that code. Codes expire after 10 minutes.');
+  if (!res.ok) throw new WalletError('No device is waiting with that code. Codes expire after 10 minutes.');
   const body = (await res.json().catch(() => null)) as { key: DeviceKey; mac: Hex; offers?: unknown[] } | null;
-  if (!body?.key) throw new Error('The link server returned an unexpected answer. Try again.');
+  if (!body?.key) throw new WalletError('The link server returned an unexpected answer. Try again.');
   const { key, mac, offers } = body;
   if (key.height !== HEIGHT || !same(keyMac(secret, apeChain.id, key), mac)) {
-    throw new Error('Link server returned a key that does not match the code.');
+    throw new WalletError('Link server returned a key that does not match the code.');
   }
   // Someone else already answered this code: it leaked. Start over.
-  if ((offers?.length ?? 0) > 0) throw new Error('This code was already used. Get a new code on the new device.');
+  if ((offers?.length ?? 0) > 0) throw new WalletError('This code was already used. Get a new code on the new device.');
   return { secret, id, key, fingerprint: fingerprint(secret, key) };
 }
 
@@ -697,13 +714,13 @@ export async function approveLink(session: Session, link: PendingLink) {
   // Look again right before registering: nobody may have answered meanwhile,
   // and the key must still be the one whose words the user just compared.
   const again = await fetchLink(linkCode(secret));
-  if (!same(again.key.root, key.root) || !same(again.key.pkSeed, key.pkSeed)) throw new Error('The waiting device changed. Start again.');
+  if (!same(again.key.root, key.root) || !same(again.key.pkSeed, key.pkSeed)) throw new WalletError('The waiting device changed. Start again.');
   const slot = await freeSlot(session.address);
-  if (slot === null) throw new Error('All 15 device slots are in use. Remove a device first.');
+  if (slot === null) throw new WalletError('All 15 device slots are in use. Remove a device first.');
   await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'), { kind: 'link' });
   const offer: LinkOffer = { address: session.address, slot, recovery: session.recovery, nonce: newNonce() };
   const posted = await fetch(`${API}/api/pair/${id}`, { method: 'POST', headers: json, body: JSON.stringify(offer) });
-  if (!posted.ok) throw new Error('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
+  if (!posted.ok) throw new WalletError('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
   return confirmCode(secret, offer.nonce, session.address, slot, key, session.recovery);
 }
 
@@ -713,8 +730,9 @@ export const deviceFingerprint = (device: NewDevice, secret: string) => fingerpr
 // ---------- unlock and sync ----------
 
 export async function unlock(password: string): Promise<Session> {
+  const gen = locks;
   const s = await load();
-  if (!s) throw new Error('No wallet');
+  if (!s) throw new WalletError('No wallet');
   if (s.v !== 4 || s.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(s.recovery.root, s.recovery.pkSeed, RECOVERY_HEIGHT), s.address)) {
     throw tampered();
   }
@@ -744,6 +762,7 @@ export async function unlock(password: string): Promise<Session> {
   // cleanly means a crash, after which the browser may have lost the final
   // counter write while a signature was already out. Skip ahead.
   await skipAfterCrash(s.address, bytesToHex(session.tree.pkSeed), session.setup ? [session.setup.pkSeed] : []);
+  if (locks !== gen) throw (wipe(session), locked());
   startHeartbeat();
   return session;
 }
@@ -800,7 +819,7 @@ export function markClosed() {
   }).catch(() => {});
 }
 
-const tampered = () => new Error('Wallet data on this device was modified. Restore from your recovery phrase.');
+const tampered = () => new WalletError('Wallet data on this device was modified. Restore from your recovery phrase.');
 
 export type Status = 'setup' | 'pending' | 'active' | 'removed' | 'superseded';
 
@@ -820,7 +839,7 @@ export async function sync(session: Session): Promise<{ session: Session; status
     const [root, pkSeed] = await readKey(session.address, own.slot, crossCheck);
     const [root1, pkSeed1] = await readKey(session.address, own.slot);
     if (!same(root, own.root) || !same(pkSeed, own.pkSeed) || !same(root1, own.root) || !same(pkSeed1, own.pkSeed)) {
-      throw new Error('The two network providers disagree about this device. Try again later.');
+      throw new WalletError('The two network providers disagree about this device. Try again later.');
     }
   }
   if (!own) {
@@ -909,7 +928,8 @@ const setupSecrets = new Set<{ master: Uint8Array; tree: KeyTree }>();
 /** Bumped on every lock: long flows compare it to stop, and drop what they made, once locked. */
 let locks = 0;
 export const lockCount = () => locks;
-const locked = () => new Error('The wallet was locked. Unlock it and try again.');
+const locked = () => new WalletError('The wallet was locked. Unlock it and try again.');
+const savedButLocked = () => new WalletError('Your wallet is saved, but it locked meanwhile. Unlock it to continue.');
 
 export function lock(session?: Session | null) {
   locks++;
@@ -936,7 +956,7 @@ function checkGas(op: Pick<UserOperation<'0.7'>, 'preVerificationGas' | 'verific
     op.callGasLimit > MAX_CGL ||
     op.maxFeePerGas > MAX_FEE_PER_GAS
   ) {
-    throw new Error('The relayer asked for an unusually high fee. Nothing was signed.');
+    throw new WalletError('The relayer asked for an unusually high fee. Nothing was signed.');
   }
 }
 
@@ -944,19 +964,19 @@ type Signer = 'device' | 'recovery' | 'rotation';
 
 async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartAccount> {
   const recovery = signer === 'recovery';
-  if (recovery && !session.setup) throw new Error('Setup is already complete');
-  if (recovery && !session.setup!.tree) throw new Error('Enter your password to finish setup.');
+  if (recovery && !session.setup) throw new WalletError('Setup is already complete');
+  if (recovery && !session.setup!.tree) throw new WalletError('Enter your password to finish setup.');
   const t = recovery ? session.setup!.tree! : session.tree;
   const slot = recovery ? 0 : session.slot;
   const seed = bytesToHex(t.pkSeed);
-  if (!recovery && slot === 0) throw new Error('This device is not active yet');
+  if (!recovery && slot === 0) throw new WalletError('This device is not active yet');
   // Creating signs upward from leaf 0 and must never reach the window that a
   // restore of a never activated account draws from.
   // Stay below a restore's margin too: someone can deploy the account around
   // our recovery key while refusing our activations, and a restore elsewhere
   // then starts at leaf 32.
   if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= CREATE_LIMIT) {
-    throw new Error('Too many activation attempts on this device. Restore with your recovery phrase instead.');
+    throw new WalletError('Too many activation attempts on this device. Restore with your recovery phrase instead.');
   }
 
   return toSmartAccount({
@@ -995,7 +1015,7 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
     async signUserOperation(params) {
       const { chainId = apeChain.id, ...op } = params;
       checkGas(op);
-      if (op.nonce >> 64n !== BigInt(slot)) throw new Error('Unexpected nonce lane. Nothing was signed.');
+      if (op.nonce >> 64n !== BigInt(slot)) throw new WalletError('Unexpected nonce lane. Nothing was signed.');
       const hash = getUserOperationHash({
         chainId,
         entryPointAddress: entryPoint07Address,
@@ -1005,10 +1025,10 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
       return withSigner(async () => {
         const now = await load();
         if (!now || !same(now.address, session.address) || now.vault.ct !== session.vaultId || (!recovery && (now.epoch !== session.epoch || now.slot !== slot))) {
-          throw new Error('Wallet changed in another tab. Reload to continue.');
+          throw new WalletError('Wallet changed in another tab. Reload to continue.');
         }
         // The recovery key only signs while setup is still pending in storage.
-        if (recovery && (!now.setup || now.setup.epoch !== session.setup!.epoch)) throw new Error('Setup is already complete. Reload to continue.');
+        if (recovery && (!now.setup || now.setup.epoch !== session.setup!.epoch)) throw new WalletError('Setup is already complete. Reload to continue.');
         if (recovery) {
           const setup = session.setup!;
           await raiseFloor(session.address, seed, setup.leaf);
@@ -1016,9 +1036,9 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
             // Read slot 0 from both providers; a lying RPC must not steer which
             // leaf we sign with.
             const [a, b] = await Promise.all([readKey(session.address, 0), readKey(session.address, 0, crossCheck)]);
-            if (!same(a[0], b[0]) || !same(a[1], b[1]) || a[2] !== b[2]) throw new Error('The two network providers disagree about this account. Try again later.');
+            if (!same(a[0], b[0]) || !same(a[1], b[1]) || a[2] !== b[2]) throw new WalletError('The two network providers disagree about this account. Try again later.');
             const [chainRoot, chainSeed, chainNext] = a;
-            if (!same(chainSeed, seed)) throw new Error('Another restore of this wallet finished first. Restore again.');
+            if (!same(chainSeed, seed)) throw new WalletError('Another restore of this wallet finished first. Restore again.');
             if (!same(chainRoot, bytesToHex(t.root))) throw tampered();
             const floor = await getFloor(session.address, seed);
             // Our own operations only ever leave the counter at setup.chainNext
@@ -1026,7 +1046,7 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
             // is signing with this same recovery key right now.
             const ours = chainNext === setup.chainNext || (chainNext > setup.leaf && chainNext <= floor);
             if (!ours) {
-              throw new Error('Another restore of this wallet is in progress. Finish it on that device, or wait and restore again.');
+              throw new WalletError('Another restore of this wallet is in progress. Finish it on that device, or wait and restore again.');
             }
           } else if (!same(bytesToHex(t.root), session.recovery.root)) {
             throw tampered();
@@ -1034,23 +1054,23 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
         }
         const n = await getFloor(session.address, seed);
         if (n >= (signer === 'device' ? SEND_LIMIT : 1 << t.height)) {
-          throw new Error(signer === 'device' ? 'Only the keys reserved for rotation are left. Rotate your key first.' : 'Key tree exhausted');
+          throw new WalletError(signer === 'device' ? 'Only the keys reserved for rotation are left. Rotate your key first.' : 'Key tree exhausted');
         }
         // Checked again under the lock: two tabs or a crash bump can pass the early check.
         if (signer === 'recovery' && !session.setup!.restore && n >= CREATE_LIMIT) {
-          throw new Error('Too many activation attempts on this device. Restore with your recovery phrase instead.');
+          throw new WalletError('Too many activation attempts on this device. Restore with your recovery phrase instead.');
         }
         await raiseFloor(session.address, seed, n + 1); // on disk before the signature exists
         // Wiped by lock while a flow was waiting: stop before spending a leaf.
-        if (!t.skSeed.some((b) => b !== 0)) throw new Error('The wallet was locked. Unlock it and try again.');
+        if (!t.skSeed.some((b) => b !== 0)) throw new WalletError('The wallet was locked. Unlock it and try again.');
         return bytesToHex(encodeSignature(signWithLeaf(t, n, hexToBytes(hash)), slot));
       });
     },
     async signMessage() {
-      throw new Error('Quanta accounts do not sign messages (no ERC 1271)');
+      throw new WalletError('Quanta accounts do not sign messages (no ERC 1271)');
     },
     async signTypedData() {
-      throw new Error('Quanta accounts do not sign typed data (no ERC 1271)');
+      throw new WalletError('Quanta accounts do not sign typed data (no ERC 1271)');
     },
   });
 }
@@ -1094,18 +1114,18 @@ function record(a: Activity) {
 
 function friendly(e: unknown): Error {
   const text = String((e as { details?: string }).details || (e as Error).message || e);
-  if (text.includes('AA21')) return new Error('Not enough APE to cover the network fee.');
-  if (text.includes('AA22')) return new Error('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
-  if (text.includes('AA25')) return new Error('Another transaction from this device is in flight. Try again shortly.');
+  if (text.includes('AA21')) return new WalletError('Not enough APE to cover the network fee.');
+  if (text.includes('AA22')) return new WalletError('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
+  if (text.includes('AA25')) return new WalletError('Another transaction from this device is in flight. Try again shortly.');
   // Relayer text alone never moves a restore to the self paid reset.
-  if (/AA3\d/.test(text)) return new Error('The free recovery reset was refused just now. Try again later.');
-  if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
-  if (/rate limited/.test(text)) return new Error('Too many requests. Wait a minute and try again.');
+  if (/AA3\d/.test(text)) return new WalletError('The free recovery reset was refused just now. Try again later.');
+  if (text.includes('already pending')) return new WalletError('Wait for your previous transaction to confirm.');
+  if (/rate limited/.test(text)) return new WalletError('Too many requests. Wait a minute and try again.');
   // Temporary: never a reason to fund an account a thief may still sweep.
-  if (/used up for today/.test(text)) return new Error('The free recovery reset is busy today. Try again later; do not send APE to this account while a lost device is still on it.');
-  if (/recent recovery reset/.test(text)) return new Error('A recovery reset failed recently. Try again in an hour.');
+  if (/used up for today/.test(text)) return new WalletError('The free recovery reset is busy today. Try again later; do not send APE to this account while a lost device is still on it.');
+  if (/recent recovery reset/.test(text)) return new WalletError('A recovery reset failed recently. Try again in an hour.');
   // Never show text from the relayer or an RPC: it could be crafted to mislead.
-  return new Error('The network could not take this transaction. Try again in a few minutes, from this device: check Activity before sending it from another one.');
+  return new WalletError('The network could not take this transaction. Try again in a few minutes, from this device: check Activity before sending it from another one.');
 }
 
 /** A relayer answer that proves the operation was not broadcast. */
@@ -1134,7 +1154,7 @@ async function findOp(hash: Hex, fromBlock: bigint) {
   const confirmed = parseEventLogs({ abi: entryPoint07Abi, eventName: 'UserOperationEvent', logs: receipt.logs }).find(
     (l) => same(l.args.userOpHash, hash) && same(l.address, entryPoint07Address),
   );
-  if (!confirmed) throw new Error('providers disagree about this operation');
+  if (!confirmed) throw new WalletError('providers disagree about this operation');
   return { success: confirmed.args.success === true, txHash: log.transactionHash };
 }
 
@@ -1180,14 +1200,14 @@ export interface Prepared {
 async function prepare(session: Session, calls: Call[], signer: Signer, callGas?: bigint, paidByPaymaster = false, outsideFunds = false): Promise<Prepared> {
   await reconcile(session).catch(() => {});
   if ((await activity()).some((a) => a.status === 'pending' && Date.now() - a.time < PENDING_HOLD_MS)) {
-    throw new Error('Your last transaction is still confirming. Check Activity, then try again.');
+    throw new WalletError('Your last transaction is still confirming. Check Activity, then try again.');
   }
   // A transaction reported as not sent that landed after all: say so once
   // before signing anything else, so nobody pays twice on a wrong answer.
   const surprise = (await activity()).find((a) => a.surprise);
   if (surprise) {
     await record({ ...surprise, surprise: false, shown: true });
-    throw new Error('An earlier transaction may have gone through after all. Check Activity before sending again.');
+    throw new WalletError('An earlier transaction may have gone through after all. Check Activity before sending again.');
   }
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
   // Every signature spends a leaf, even one the relayer then refuses, so wait
@@ -1196,7 +1216,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   for (let i = 0; !outsideFunds; i++) {
     const busy = await bundler.request({ method: 'quanta_busy', params: [session.address, signer === 'recovery' ? 0 : session.slot] } as never).catch(() => false);
     if (!busy) break;
-    if (i >= 20) throw new Error('Wait for your previous transaction to confirm.');
+    if (i >= 20) throw new WalletError('Wait for your previous transaction to confirm.');
     await new Promise((r) => setTimeout(r, 3000));
   }
   if (paidByPaymaster) {
@@ -1204,9 +1224,9 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     const [last, other] = await Promise.all(
       [publicClient, crossCheck].map((c) => c.readContract({ address: PAYMASTER, abi: paymasterAbi, functionName: 'lastReset', args: [session.address] })),
     );
-    if (last !== other) throw new Error('The two network providers disagree about this account. Try again shortly.');
+    if (last !== other) throw new WalletError('The two network providers disagree about this account. Try again shortly.');
     if (last !== 0n && Number(last) + PAYMASTER_INTERVAL_S > Date.now() / 1000) {
-      throw new Error('PAYMASTER: the free recovery reset was already used this month.');
+      throw new WalletError('PAYMASTER: the free recovery reset was already used this month.');
     }
   }
   const account = await toQuantaAccount(session, signer);
@@ -1237,14 +1257,14 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   );
   if (skipped) {
     const confirmed = await crossCheck.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [session.address, lane] });
-    if (confirmed < op.nonce) throw new Error('Your last transaction is still confirming. Try again shortly.');
+    if (confirmed < op.nonce) throw new WalletError('Your last transaction is still confirming. Try again shortly.');
   }
   checkGas(op);
   const maxFee = (op.preVerificationGas + op.verificationGasLimit + op.callGasLimit) * op.maxFeePerGas;
   // Refuse here, before a leaf is spent, what the EntryPoint would refuse later.
   if (paidByPaymaster) {
     // Passing: wait for fees to fall rather than move to a reset a thief can race.
-    if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new Error('Network fees are too high for the free recovery reset right now. Try again later.');
+    if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new WalletError('Network fees are too high for the free recovery reset right now. Try again later.');
   } else if (!outsideFunds) {
     // The higher figure from either provider: a lying one can then only make
     // the amount we ask for smaller (the operation fails), never larger.
@@ -1260,7 +1280,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     const value = calls.reduce((t, c) => t + (c.value ?? 0n), 0n);
     const need = value + (maxFee > deposit ? maxFee - deposit : 0n);
     if (balance < need) {
-      throw new Error(
+      throw new WalletError(
         signer === 'recovery'
           ? `Not enough APE for this reset. Send ${formatEther(need - balance)} APE to the account, no more: a lost device still on the account can take anything extra. Then finish the restore at once.`
           : 'Not enough APE to cover the amount and the network fee.',
@@ -1285,8 +1305,8 @@ async function agreedNonce(sender: Address, primary: bigint) {
   const other = await crossCheck
     .readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [sender, primary >> 64n] })
     .catch(() => undefined);
-  if (other === undefined) throw new Error('Could not reach the second network provider. Try again shortly.');
-  if (other !== primary) throw new Error('The two network providers disagree about this account. Try again shortly.');
+  if (other === undefined) throw new WalletError('Could not reach the second network provider. Try again shortly.');
+  if (other !== primary) throw new WalletError('The two network providers disagree about this account. Try again shortly.');
   return primary;
 }
 
@@ -1307,7 +1327,7 @@ async function refuseSurprise(nonce: bigint) {
   );
   if (hit.length === 0) return;
   for (const a of hit) await record({ ...a, status: a.status === 'refused' ? 'unknown' : a.status, surprise: false, shown: true });
-  throw new Error('An earlier transaction may have gone through after all. Check Activity before sending again.');
+  throw new WalletError('An earlier transaction may have gone through after all. Check Activity before sending again.');
 }
 
 /** Sends a signed operation some other way than the relayer; returns its userOpHash. */
@@ -1356,7 +1376,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
         );
         retry = seen.every((n) => n <= op.nonce);
       }
-      if (!retry) throw new Error('This transaction was already submitted. Check Activity.');
+      if (!retry) throw new WalletError('This transaction was already submitted. Check Activity.');
       const others = list.filter((x) => x.userOpHash !== userOpHash);
       await kvSet('activity', [a, ...others].slice(0, 100));
       return;
@@ -1379,7 +1399,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
       // The user turned the transaction down in their other wallet: not sent.
       if (send && rejected(e)) {
         await record({ ...a, status: 'refused' });
-        throw Object.assign(new Error('The transaction was rejected in your other wallet.'), { notSent: true });
+        throw Object.assign(new WalletError('The transaction was rejected in your other wallet.'), { notSent: true });
       }
       // Only a definite refusal means the operation can not land. Anything else
       // (timeouts, network errors, an unclear relayer failure) stays pending and
@@ -1390,21 +1410,21 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
         await record({ ...a, status: 'refused' });
         throw Object.assign(friendly(e), { notSent: true });
       }
-      throw new Error('This transaction may have been sent. Check Activity before trying again.');
+      throw new WalletError('This transaction may have been sent. Check Activity before trying again.');
     });
-  if (!same(returned, userOpHash)) throw new Error('The relayer answered for a different operation. Check Activity.');
+  if (!same(returned, userOpHash)) throw new WalletError('The relayer answered for a different operation. Check Activity.');
 
   // Wait for the EntryPoint event ourselves rather than trusting a relayer receipt.
   for (let i = 0; i < 60; i++) {
     const r = await findOp(userOpHash, from).catch(() => undefined);
     if (r) {
       await record({ ...a, ...r, status: r.success ? 'success' : 'failed' });
-      if (!r.success) throw new Error('Transaction reverted');
+      if (!r.success) throw new WalletError('Transaction reverted');
       return r.txHash;
     }
     await new Promise((res) => setTimeout(res, 2000));
   }
-  throw new Error('Submitted but not confirmed yet. Check Activity before sending again.');
+  throw new WalletError('Submitted but not confirmed yet. Check Activity before sending again.');
 }
 
 /**
@@ -1434,9 +1454,9 @@ async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
     chain = await wc.getChainId();
   } catch {
     // Never show the other wallet's own text: it is not ours to vouch for.
-    throw new Error('Your other wallet did not connect. Nothing was signed.');
+    throw new WalletError('Your other wallet did not connect. Nothing was signed.');
   }
-  if (!from || chain !== apeChain.id) throw new Error('Switch your other wallet to ApeChain, then try again. Nothing was signed.');
+  if (!from || chain !== apeChain.id) throw new WalletError('Switch your other wallet to ApeChain, then try again. Nothing was signed.');
   const requiredOf = (op: UserOperation<'0.7'>) => (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
   const sender: Sender = async (op) => {
     const required = requiredOf(op);
@@ -1455,7 +1475,7 @@ async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
     // The outer transaction burns about as much gas again as the operation.
     const need = requiredOf(op) * 2n;
     const have = await publicClient.getBalance({ address: from });
-    if (have < need) throw new Error(`Your other wallet needs ${formatEther(need - have)} more APE for this step. Nothing was signed.`);
+    if (have < need) throw new WalletError(`Your other wallet needs ${formatEther(need - have)} more APE for this step. Nothing was signed.`);
   };
   return sender;
 }
@@ -1470,7 +1490,12 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
   if (locks !== gen) throw locked();
   const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
   if (locks !== gen) throw (master.fill(0), locked());
-  const tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
+  let tree: KeyTree;
+  try {
+    tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
+  } catch (e) {
+    throw (master.fill(0), e);
+  }
   const held = { master, tree };
   setupSecrets.add(held);
   try {
@@ -1513,7 +1538,7 @@ async function finishSetupWith(session: Session, send?: Sender): Promise<Session
       }
     }
     // New key material goes out only once both providers show no device left.
-    if ((await devicesAgreed(session.address)).length > 0) throw new Error('A device is still on the account after the reset. Try again.');
+    if ((await devicesAgreed(session.address)).length > 0) throw new WalletError('A device is still on the account after the reset. Try again.');
     const next = await nextRecoveryKey(session);
     const slot = (await freeSlot(session.address)) ?? 1;
     // Reset again in the same operation: if the device list above came from a
@@ -1549,7 +1574,7 @@ async function nextRecoveryKey(session: Session) {
     t.tree.skSeed.fill(0);
     return k;
   }
-  throw new Error('Could not find an unused recovery key');
+  throw new WalletError('Could not find an unused recovery key');
 }
 
 export function prepareSend(session: Session, to: Address, value: bigint) {
@@ -1562,7 +1587,7 @@ export function send(p: Prepared, to: Address, value: bigint) {
 
 /** Remove another device, for example a lost phone. */
 export async function removeDevice(session: Session, slot: number) {
-  if (slot === session.slot || slot === 0) throw new Error('Can not remove this device or the recovery key');
+  if (slot === session.slot || slot === 0) throw new WalletError('Can not remove this device or the recovery key');
   await submit(await prepare(session, [selfCall('removeKey', [BigInt(slot)])], 'device'), { kind: 'remove' });
 }
 
@@ -1572,11 +1597,16 @@ export async function rotate(session: Session): Promise<Session> {
   const epoch = session.epoch + 1; // this device's secret is ours alone, so the next epoch is always unused
   const t = await tree(session.secret, epoch);
   const k = pub(t.tree);
-  await submit(await prepare(session, [selfCall('rotateKey', [k.root, k.pkSeed, HEIGHT])], 'rotation'), { kind: 'rotate' });
-  await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
+  try {
+    await submit(await prepare(session, [selfCall('rotateKey', [k.root, k.pkSeed, HEIGHT])], 'rotation'), { kind: 'rotate' });
+    await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
+  } catch (e) {
+    // sync finds a rotation that did land and rebuilds this tree from the secret.
+    throw (t.tree.skSeed.fill(0), e);
+  }
   session.tree.skSeed.fill(0);
   // Locked while this ran: never hand back a live key to a locked app.
-  if (locks !== gen) throw (t.tree.skSeed.fill(0), new Error('Your key was rotated, and the wallet locked meanwhile. Unlock to continue; do not rotate again.'));
+  if (locks !== gen) throw (t.tree.skSeed.fill(0), new WalletError('Your key was rotated, and the wallet locked meanwhile. Unlock to continue; do not rotate again.'));
   return { ...session, epoch, tree: t.tree };
 }
 

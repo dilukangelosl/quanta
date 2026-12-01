@@ -1,8 +1,8 @@
 // Device linking, shared by the wallet and the relay server.
 //
 // The new device shows a 20 character code: 18 random characters (90 bits,
-// the secret S) and 2 check characters that catch typos. Nothing the server
-// ever sees lets it test guesses of S:
+// the secret S) and 2 check characters that catch typos. What the server sees
+// would let it check a guess of S, but S has 90 bits, so guessing is hopeless:
 //  * the mailbox id is H(S), and the new device uploads its key K with a full
 //    256 bit MAC H(S, K), so only someone holding S can check the key;
 //  * the approving device adds a fresh random nonce N to its offer and shows
@@ -98,13 +98,13 @@ export function parseLinkCode(typed: string) {
 }
 
 /**
- * Six words (66 bits) derived from a device key alone, not keyed with the link
- * secret. Both devices show them and the user compares before approving, so
- * even someone who knows the secret would have to grind 2^66 keys within the
- * 15 minute window to pass off a key of their own.
+ * Six words (66 bits) derived from the device key and the link secret. Both
+ * devices show them and the user compares before approving. Keyed with the
+ * secret, nothing can be precomputed: someone who knows the secret still has
+ * to grind 2^66 keys within the 15 minute window to pass off a key of theirs.
  */
-export function fingerprint(k: DeviceKey) {
-  let bits = BigInt(keccak256(concat([tag('quanta.link.v4.fingerprint'), ...key(k)])));
+export function fingerprint(secret: string, k: DeviceKey) {
+  let bits = BigInt(keccak256(concat([tag('quanta.link.v4.fingerprint'), tag(secret), ...key(k)])));
   const words: string[] = [];
   for (let i = 0; i < 6; i++) {
     words.push(wordlist[Number(bits >> 245n)]);

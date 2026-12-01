@@ -22,6 +22,7 @@ import {
   encodeFunctionData,
   hexToBytes,
   http,
+  parseEventLogs,
   parseAbiParameters,
   toFunctionSelector,
   type Address,
@@ -58,6 +59,12 @@ const SEND_LIMIT = (1 << HEIGHT) - RESERVE;
 // leaves (about 1 in 1,350 for a pair at height 12, two signatures each).
 // The last step of a restore rotates the recovery key away.
 const RESTORE_MARGIN = 32;
+// A restore picks its first leaf from a window of this size above the
+// counter, so an abandoned restore wastes at most about this much of the tree,
+// and the last RECOVERY_RESERVE leaves are kept so a restore that has removed
+// every device can always finish rotating the recovery key.
+const RESTORE_WINDOW = 1024;
+const RECOVERY_RESERVE = 256;
 // resetDevices deletes up to 15 keys; the reset is signed with a call gas limit
 // that covers that worst case, so filling slots first can not make it run out.
 const RESET_CALL_GAS = 500_000n;
@@ -347,10 +354,31 @@ function findEpoch(secret: Uint8Array, onchainSeed: Hex, height: number) {
   return -1;
 }
 
-const isDeployed = async (address: Address) => {
-  const code = await publicClient.getCode({ address });
+const deployedOn = async (client: typeof publicClient, address: Address) => {
+  const code = await client.getCode({ address });
   return !!code && code !== '0x';
 };
+const isDeployed = (address: Address) => deployedOn(publicClient, address);
+
+/** Deployment as both providers see it; refuses if they disagree. */
+async function deployedAgreed(address: Address) {
+  const [a, b] = await Promise.all([deployedOn(publicClient, address), deployedOn(crossCheck, address)]);
+  if (a !== b) throw new Error('The two network providers disagree about this account. Try again later.');
+  return a;
+}
+
+/** Device slots (1 to 15) in use, as both providers see them. */
+async function devicesAgreed(address: Address) {
+  if (!(await deployedAgreed(address))) return [];
+  const seen = await Promise.all(
+    [publicClient, crossCheck].map((c) =>
+      Promise.all(Array.from({ length: MAX_SLOTS - 1 }, (_, i) => readKey(address, i + 1, c))).then((ks) =>
+        ks.map((k, i) => (BigInt(k[0]) !== 0n ? i + 1 : 0)).filter(Boolean),
+      ),
+    ),
+  );
+  return [...new Set([...seen[0], ...seen[1]])];
+}
 
 const readKey = (address: Address, slot: number, client = publicClient) =>
   client.readContract({ address, abi: accountAbi, functionName: 'keys', args: [BigInt(slot)] });
@@ -408,7 +436,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
   let chainNext = 0;
   if (restore) {
     let next = 0;
-    if (await isDeployed(address)) {
+    if (await deployedAgreed(address)) {
       const [root, pkSeed, nextLeaf] = await readKey(address, 0);
       // A restore picks its leaf from this counter, so both providers must agree on it.
       const [, otherSeed, otherNext] = await readKey(address, 0, crossCheck);
@@ -421,7 +449,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     }
     chainNext = next;
     const lo = next + RESTORE_MARGIN;
-    const hi = 1 << RECOVERY_HEIGHT;
+    const hi = Math.min(lo + RESTORE_WINDOW, (1 << RECOVERY_HEIGHT) - RECOVERY_RESERVE);
     if (hi - lo < 64) throw new Error('The recovery key is nearly used up. Restore is not safe; contact support.');
     leaf = lo + randomBelow(hi - lo);
   }
@@ -444,6 +472,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     await save(stored);
   });
   await kvSet('activity', []);
+  startHeartbeat();
   return {
     address,
     slot: 0,
@@ -500,14 +529,7 @@ export async function pollLink(id: string, device: NewDevice, secret: string): P
  * fails its checks, nothing is accepted. Then check that the address follows
  * from the recovery key and the chain holds our key in that slot.
  */
-export async function finishLink(
-  device: NewDevice,
-  secret: string,
-  offers: LinkOffer[],
-  typedConfirm: string,
-  password: string,
-  expected: string | null,
-): Promise<Session> {
+export async function checkLink(device: NewDevice, secret: string, offers: LinkOffer[], typedConfirm: string): Promise<LinkOffer> {
   const key = pub(device.tree);
   const typed = normalizeCode(typedConfirm);
   const matching = offers.slice(0, MAX_OFFERS).filter((o) => {
@@ -529,7 +551,11 @@ export async function finishLink(
     const [root, pkSeed] = await readKey(offer.address, offer.slot, client);
     if (!same(root, key.root) || !same(pkSeed, key.pkSeed)) throw new Error('This device is not registered on that account yet.');
   }
+  return offer;
+}
 
+/** New device side, after the user confirmed the account address matches the other device: save. */
+export async function saveLink(device: NewDevice, offer: LinkOffer, password: string, expected: string | null): Promise<Session> {
   const id = { address: offer.address, recovery: offer.recovery };
   const stored: Stored = {
     v: 4,
@@ -543,6 +569,7 @@ export async function finishLink(
     await save(stored);
   });
   await kvSet('activity', []);
+  startHeartbeat();
   return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
 }
 
@@ -567,12 +594,16 @@ export async function fetchLink(typedCode: string): Promise<PendingLink> {
   }
   // Someone else already answered this code: it leaked. Start over.
   if ((offers?.length ?? 0) > 0) throw new Error('This code was already used. Get a new code on the new device.');
-  return { secret, id, key, fingerprint: fingerprint(key) };
+  return { secret, id, key, fingerprint: fingerprint(secret, key) };
 }
 
 /** Existing device side, step 2, after the user confirmed the fingerprint: register the device. Returns the confirm code to show. */
 export async function approveLink(session: Session, link: PendingLink) {
   const { secret, id, key } = link;
+  // Look again right before registering: nobody may have answered meanwhile,
+  // and the key must still be the one whose words the user just compared.
+  const again = await fetchLink(linkCode(secret));
+  if (!same(again.key.root, key.root) || !same(again.key.pkSeed, key.pkSeed)) throw new Error('The waiting device changed. Start again.');
   const slot = await freeSlot(session.address);
   if (slot === null) throw new Error('All 15 device slots are in use. Remove a device first.');
   await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'), { kind: 'link' });
@@ -583,7 +614,7 @@ export async function approveLink(session: Session, link: PendingLink) {
 }
 
 /** The fingerprint the new device shows next to its code. */
-export const deviceFingerprint = (device: NewDevice) => fingerprint(pub(device.tree));
+export const deviceFingerprint = (device: NewDevice, secret: string) => fingerprint(secret, pub(device.tree));
 
 // ---------- unlock and sync ----------
 
@@ -622,7 +653,14 @@ export async function unlock(password: string): Promise<Session> {
         await tx('kv', 'readwrite', (st) => st.delete(k));
       }
     }
-    if (crashed) for (const seed of seeds) await raiseFloor(s.address, seed, (await getFloor(s.address, seed)) + UNCLEAN_MARGIN);
+    if (crashed) {
+      for (const seed of seeds) {
+        const f = await getFloor(s.address, seed);
+        // Never skip into the leaves held back for rotation.
+        const cap = seed === seeds[0] ? Math.max(f, SEND_LIMIT) : f + UNCLEAN_MARGIN;
+        await raiseFloor(s.address, seed, Math.min(f + UNCLEAN_MARGIN, cap));
+      }
+    }
   });
   startHeartbeat();
   return session;
@@ -822,7 +860,7 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
         if (recovery) {
           const setup = session.setup!;
           await raiseFloor(session.address, seed, setup.leaf);
-          if (await isDeployed(session.address)) {
+          if (await deployedAgreed(session.address)) {
             // Read slot 0 from both providers; a lying RPC must not steer which
             // leaf we sign with.
             const [a, b] = await Promise.all([readKey(session.address, 0), readKey(session.address, 0, crossCheck)]);
@@ -897,6 +935,11 @@ function refused(e: unknown) {
   return code === -32602 || code === -32500 || code === -32601 || /already pending|relayer busy|rate limited/.test(text);
 }
 
+/**
+ * The EntryPoint event for an operation, found through the primary provider
+ * and confirmed against the second one's copy of that transaction's receipt,
+ * so neither provider alone can make a landed operation look failed.
+ */
 async function findOp(hash: Hex, fromBlock: bigint) {
   const [log] = await publicClient.getContractEvents({
     address: entryPoint07Address,
@@ -905,7 +948,13 @@ async function findOp(hash: Hex, fromBlock: bigint) {
     args: { userOpHash: hash },
     fromBlock: fromBlock > 0n ? fromBlock : 0n,
   });
-  return log && { success: log.args.success === true, txHash: log.transactionHash };
+  if (!log) return undefined;
+  const receipt = await crossCheck.getTransactionReceipt({ hash: log.transactionHash });
+  const confirmed = parseEventLogs({ abi: entryPoint07Abi, eventName: 'UserOperationEvent', logs: receipt.logs }).find(
+    (l) => same(l.args.userOpHash, hash) && same(l.address, entryPoint07Address),
+  );
+  if (!confirmed) throw new Error('providers disagree about this operation');
+  return { success: confirmed.args.success === true, txHash: log.transactionHash };
 }
 
 /** Settle pending activity from the chain. A used nonce means landed or replaced. */
@@ -956,7 +1005,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   if (paidByPaymaster) {
     // QuantaPaymaster pays this recovery reset, so a drained account can still run it.
     op.paymaster = PAYMASTER;
-    op.paymasterVerificationGasLimit = 150_000n;
+    op.paymasterVerificationGasLimit = 200_000n;
     op.paymasterPostOpGasLimit = 60_000n;
     op.paymasterData = '0x';
     op.preVerificationGas += 2_000n; // paymasterAndData adds calldata
@@ -1037,7 +1086,9 @@ export async function finishSetup(session: Session): Promise<Session> {
   if (!setup) return session;
   const k = pub(session.tree);
   if (setup.restore) {
-    if ((await devices(session.address)).some((d) => d.slot !== 0)) {
+    // A device either provider reports counts: a lying RPC must not be able to
+    // hide a thief's device and make us skip the reset.
+    if ((await devicesAgreed(session.address)).length > 0) {
       const reset = [selfCall('resetDevices', [])];
       try {
         await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS, true), { kind: 'setup' });
@@ -1048,6 +1099,8 @@ export async function finishSetup(session: Session): Promise<Session> {
         await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
       }
     }
+    // New key material goes out only once both providers show no device left.
+    if ((await devicesAgreed(session.address)).length > 0) throw new Error('A device is still on the account after the reset. Try again.');
     const next = await nextRecoveryKey(session);
     const slot = (await freeSlot(session.address)) ?? 1;
     // Reset again in the same operation: if the device list above came from a
@@ -1080,8 +1133,13 @@ async function nextRecoveryKey(session: Session) {
   const { master, epoch } = session.setup!;
   for (let e = epoch + 1; e <= epoch + 32; e++) {
     const seed = bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT)));
-    const deployed = await isDeployed(session.address);
-    if (deployed && (await publicClient.readContract({ address: session.address, abi: accountAbi, functionName: 'usedSeeds', args: [seed] }))) continue;
+    const deployed = await deployedAgreed(session.address);
+    if (deployed) {
+      const used = await Promise.all(
+        [publicClient, crossCheck].map((c) => c.readContract({ address: session.address, abi: accountAbi, functionName: 'usedSeeds', args: [seed] })),
+      );
+      if (used.some(Boolean)) continue;
+    }
     const t = await tree(master, e, RECOVERY_HEIGHT);
     const k = pub(t.tree);
     t.tree.skSeed.fill(0);

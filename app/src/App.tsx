@@ -87,11 +87,11 @@ export default function App() {
         )}
       </main>
       <footer className="foot">
-        {(/iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) &&
+        {/Safari/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg|Firefox|FxiOS/.test(navigator.userAgent) &&
           !window.matchMedia('(display-mode: standalone)').matches && (
           <p className="warn small">
-            On iPhone and iPad, Safari can delete a website's storage after a week without visits. Add Quanta to your
-            Home Screen and use it from there.
+            Safari can delete a website's storage after a week without visits. On iPhone or iPad, add Quanta to your
+            Home Screen and use it from there; on a Mac, use Chrome with the Quanta extension.
           </p>
         )}
         {persistent === false && (
@@ -343,6 +343,8 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   const [expected, setExpected] = useState<string | null>(null);
   useEffect(() => void W.walletId().then(setExpected), []);
   const [typed, setTyped] = useState('');
+  const [offer, setOffer] = useState<W.LinkOffer | null>(null);
+  const [seen, setSeen] = useState<W.LinkOffer[]>([]);
   const [error, setError] = useState('');
 
   async function start(password: string) {
@@ -382,6 +384,8 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       if (step === 'code' && Date.now() - link.at > CODE_LIFETIME_MS) return setStep('expired');
       try {
         const offers = await W.pollLink(link.id, device, link.secret);
+        // Keep what we saw: the mailbox expires, our confirmation should not.
+        if (offers.length) setSeen(offers);
         if (offers.length && step === 'code') setStep('confirm');
       } catch (e) {
         setError((e as Error).message);
@@ -395,8 +399,16 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     e.preventDefault();
     setError('');
     try {
-      const offers = await W.pollLink(link!.id, device!, link!.secret);
-      onDone(await W.finishLink(device!, link!.secret, offers, typed, pw, expected));
+      const fresh = await W.pollLink(link!.id, device!, link!.secret).catch(() => [] as W.LinkOffer[]);
+      setOffer(await W.checkLink(device!, link!.secret, fresh.length ? fresh : seen, typed));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function save() {
+    try {
+      onDone(await W.saveLink(device!, offer!, pw, expected));
     } catch (err) {
       setError((err as Error).message);
     }
@@ -424,19 +436,36 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
           <button onClick={newCode}>Get a new code</button>
         </>
       )}
-      {(step === 'code' || step === 'confirm') && link && (
+      {step === 'code' && link && (
         <>
           <p className="muted">On a device that already has your wallet, open Devices, choose Approve a device and enter:</p>
           <p className="code">{formatCode(link.code)}</p>
           <p className="muted small">Your other device will show six words. They must be exactly:</p>
-          <p className="code small-code">{device && W.deviceFingerprint(device)}</p>
+          <p className="code small-code">{device && W.deviceFingerprint(device, link.secret)}</p>
           <p className="muted small">
             Only type this into your own Quanta wallet. Nobody from Quanta will ever ask you for it. It expires in 15
             minutes.
           </p>
         </>
       )}
-      {step === 'confirm' && (
+      {step === 'confirm' && offer && (
+        <div className="note">
+          <strong>This device will join account</strong>
+          <p className="code small-code">{offer.address}</p>
+          Check your other device shows the same address under Devices, then finish. If it differs, stop: someone else
+          answered your code.
+          {error && <p className="error">{error}</p>}
+          <div className="row">
+            <button type="button" className="secondary" onClick={onBack}>
+              It differs
+            </button>
+            <button type="button" onClick={save}>
+              Same address, finish
+            </button>
+          </div>
+        </div>
+      )}
+      {step === 'confirm' && !offer && (
         <form onSubmit={confirm}>
           <p className="muted">Your other device now shows an 8 character code. Type it here to finish.</p>
           <label>
@@ -841,6 +870,8 @@ function DevicesCard(props: {
         <div className="note">
           <strong>Device approved.</strong> Type this code on the new device to finish:
           <p className="code">{confirmCode}</p>
+          The new device will then show this account address; check it matches:
+          <p className="code small-code">{props.session.address}</p>
           <button className="link" onClick={() => setConfirmCode('')}>
             Done
           </button>

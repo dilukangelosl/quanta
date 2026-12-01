@@ -3,9 +3,9 @@ import { entryPoint07Address } from 'viem/account-abstraction';
 import { ACCOUNT_INIT_CODE } from './accountInitCode.ts';
 
 /** QuantaFactory on ApeChain, deployed by script/Deploy.s.sol. */
-export const FACTORY = '0x5071c0Faf524804755CE208754F6E3E3d9f32F56' as const;
+export const FACTORY = '0x1b7Ab790793192c4DFaB318D46d0FE293F51d772' as const;
 /** keccak256 of the runtime code of every account this factory deploys. */
-export const ACCOUNT_CODEHASH = '0x52d3341b6e864497ff98cb4080b42cae7b1f3eb0fb3ed421a6c740022d74c72f' as const;
+export const ACCOUNT_CODEHASH = '0xc8290a4090ead3cc2af1fb360e75b01c1fa1bba5201450b33fbfbce81f51eb1f' as const;
 
 export const factoryAbi = parseAbi([
   'function createAccount(bytes32 root, bytes32 pkSeed, uint8 height) returns (address)',
@@ -14,10 +14,12 @@ export const factoryAbi = parseAbi([
 
 export const accountAbi = parseAbi([
   'struct Call { address target; uint256 value; bytes data; }',
-  'function execute(address target, uint256 value, bytes data)',
-  'function executeBatch(Call[] calls)',
-  'function setKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight)',
+  'struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }',
+  'function executeUserOp(PackedUserOperation userOp, bytes32 userOpHash)',
+  'function addKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight)',
+  'function rotateKey(bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight)',
   'function removeKey(uint256 slot)',
+  'function resetDevices()',
   'function keys(uint256 slot) view returns (bytes32 root, bytes32 pkSeed, uint32 nextLeaf, uint8 height)',
 ]);
 

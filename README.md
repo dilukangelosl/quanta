@@ -13,13 +13,13 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 | Chain | Contract | Address |
 | --- | --- | --- |
 | ApeChain (33139) | QuantaFactory v5.1 | [`0xfFf139c0686507b29070c40629B8b4811E839096`](https://apescan.io/address/0xfFf139c0686507b29070c40629B8b4811E839096#code) |
-| ApeChain (33139) | QuantaPaymaster v5.4 | [`0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3`](https://apescan.io/address/0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3#code) |
+| ApeChain (33139) | QuantaPaymaster v5.13 | [`0x7216277Ad492EB5F105C6B203d191B764236cC74`](https://apescan.io/address/0x7216277Ad492EB5F105C6B203d191B764236cC74#code) |
 | ApeChain (33139) | QuantaRescue v5.9 | [`0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59`](https://apescan.io/address/0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
 Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0xfFf139c0686507b29070c40629B8b4811E839096). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 
-Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`, v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772` and v5 `0xF573220D418612B14fF2008C26c4f391EfE93B7d`. Retired paymasters: v5.2 `0xe258678e675a73B51ad8bdB41567788e5d189913` and v5.3 `0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f` (their leftover deposits are not used by the app). Retired rescue helpers: v5.1 `0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673` and v5.5 `0xa144c4F1aC431cC37eCA21c48dAd8B07B7AD03b4`. Their accounts keep working on chain, but the current wallet does not open them.
+Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`, v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772` and v5 `0xF573220D418612B14fF2008C26c4f391EfE93B7d`. Retired paymasters: v5.2 `0xe258678e675a73B51ad8bdB41567788e5d189913` and v5.3 `0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f` and v5.4 `0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3` (their leftover deposits are not used by the app). Retired rescue helpers: v5.1 `0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673` and v5.5 `0xa144c4F1aC431cC37eCA21c48dAd8B07B7AD03b4`. Their accounts keep working on chain, but the current wallet does not open them.
 
 The wallet is live at https://quanta.blocklabsstudio.com (a Cloudflare Worker that also runs the relayer).
 
@@ -31,7 +31,7 @@ Every device gets its own key. Your 24 words are a recovery key, not something a
 2. **Fund and activate.** Send APE to your address, then press Activate. One transaction, signed with the recovery key, deploys the account and registers this device. A new account costs roughly 0.2 APE in fees. After that the app wipes the phrase; the paper copy is the only one.
 3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be; confirm with your password and the wallet signs exactly what you reviewed.
 4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code and six words. Type the code under Devices on a device you already have, with your password, check the six words match, and approve. That device then shows a 12 character code and its account address; type the code on the new device, check it shows the same address, and finish. The new device never sees your phrase. It can sign 24 hours later; until then every other device shows it, so a device approved by mistake or by trickery can be removed before it acts.
-5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That first removes every device (a paymaster pays this step, so a thief can not stop it by emptying the account), then rotates the recovery key and registers the new device. No device can touch the recovery key.
+5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That first removes every device (a paymaster pays this step, so emptying the account does not stop it; see SECURITY.md for the daily sponsorship limits), then rotates the recovery key and registers the new device. No device can touch the recovery key.
 6. **Watch key health.** Each device has 1,024 signatures per key set. Rotate when fewer than 64 are left; the last 4 are kept for the rotation itself.
 
 Where to run it:

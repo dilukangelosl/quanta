@@ -30,3 +30,4 @@ broadcast/**/*.lock
 # Extension build and wrangler state
 dist-ext/
 .wrangler/
+.dev.vars

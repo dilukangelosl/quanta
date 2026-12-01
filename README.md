@@ -12,12 +12,12 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 
 | Chain | Contract | Address |
 | --- | --- | --- |
-| ApeChain (33139) | QuantaFactory v3 | [`0x5071c0Faf524804755CE208754F6E3E3d9f32F56`](https://apescan.io/address/0x5071c0Faf524804755CE208754F6E3E3d9f32F56#code) |
+| ApeChain (33139) | QuantaFactory v4 | [`0x1b7Ab790793192c4DFaB318D46d0FE293F51d772`](https://apescan.io/address/0x1b7Ab790793192c4DFaB318D46d0FE293F51d772#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
-Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0x5071c0Faf524804755CE208754F6E3E3d9f32F56). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
+Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0x1b7Ab790793192c4DFaB318D46d0FE293F51d772). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 
-Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C` and v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`. Their accounts keep working on chain, but the current wallet does not open them.
+Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685` and v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`. Their accounts keep working on chain, but the current wallet does not open them.
 
 The wallet is live at https://quanta.blocklabsstudio.com (a Cloudflare Worker that also runs the relayer).
 
@@ -28,14 +28,16 @@ Every device gets its own key. Your 24 words are a recovery key, not something a
 1. **Create.** Write down the 24 word recovery phrase, then set a password for this device. Quanta builds two key sets on the device: the recovery key from your phrase, and a random key that belongs only to this device.
 2. **Fund and activate.** Send APE to your address, then press Activate. One transaction, signed with the recovery key, deploys the account and registers this device. A new account costs roughly 0.2 APE in fees. After that the app wipes the phrase; the paper copy is the only one.
 3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be, and confirming signs exactly what you reviewed.
-4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 12 character code. Type it under Devices on a device you already have and approve. That device shows a 6 character code; type it on the new device to finish. The new device never sees your phrase.
-5. **Lost a device.** Remove it from the Devices list on any other device. If every device is gone, *Restore with recovery phrase* on a new one. That registers the new device, rotates the recovery key and, by default, removes every other device.
+4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code. Type it under Devices on a device you already have, with your password, and approve. That device shows a 6 character code; type it on the new device to finish. The new device never sees your phrase. Only approve a device you are holding: an approved device can spend everything.
+5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That registers the new device, rotates the recovery key and removes every other device in one transaction. No device can touch the recovery key, so a stolen device can not lock you out of this.
 6. **Watch key health.** Each device has 1,024 signatures per key set. Rotate when fewer than 64 are left; the last 4 are kept for the rotation itself.
 
 Where to run it:
 
 * **Desktop:** the Chrome extension in `app/dist-ext` (`npm run build:extension`, then load it unpacked or publish it). Its storage is private to the extension and survives clearing browsing data.
-* **Mobile:** open the site and use *Add to Home Screen*. Installed, the storage is not evicted.
+* **Mobile:** open the site and use *Add to Home Screen*. Installed, the storage is not evicted. Deleting the home screen app, or uninstalling the extension, deletes that device's key: remove it from another device and keep your recovery phrase.
+
+The extension is the most trusted way to run Quanta: its code is fixed at install time. The website and the installed mobile app load their code from the server each time, so they trust whoever runs the server not to ship malicious code.
 
 Run it locally:
 
@@ -62,7 +64,7 @@ The price is state: each one time key may sign exactly once. Quanta is built aro
 ## How it works
 
 ```
-recovery phrase ──► recovery key tree ─────────► slot 0   (address commits to it)
+recovery phrase ──► recovery key tree (2^12) ──► slot 0   (address commits to it)
 device secret A ──► device key tree   ─────────► slot 1   ┐
 device secret B ──► device key tree   ─────────► slot 2   ├─ QuantaAccount, one counter each
                                                           ┘
@@ -74,7 +76,8 @@ validateUserOp   = recompute that slot's root, check i >= nextLeaf, set nextLeaf
 * **One time keys are enforced on chain.** Within a slot the account rejects any leaf at or below the last accepted one. Skipping leaves is allowed, reusing them is not.
 * **Losing storage is losing a device, never reusing a key.** A device's secret and its counter live in the same storage. If that storage disappears the device simply can not sign; remove its slot.
 * **The phrase is a recovery key, not a hot key.** It is only held, encrypted, until setup lands. Restoring rotates the recovery key, so each recovery tree signs at most twice.
-* **No key set comes back.** Seeds are derived from secret, chain id, height and epoch. The account remembers every public seed it has used in any slot, and the factory has no salt, so one key set has exactly one account and one counter per chain.
+* **Signer aware key management.** Operations execute through `executeUserOp`, so the account knows which slot signed. Devices can add devices, remove devices and rotate their own key. Only the recovery key can rotate itself or remove every device, and a new device can only go into an empty slot.
+* **No key set comes back.** Seeds are derived from secret, chain id, factory, height and epoch. The account remembers every public seed it has used in any slot, and the factory has no salt, so one key set has exactly one account and one counter per chain.
 * **Tweaked hashing.** Every keccak call includes the public seed and its exact position (leaf, chain, step, tree level), and the message digest binds the root, which blocks multi target attacks.
 * **Small surface.** No proxy, no upgrade path, no modules, no ERC 1271. The code you audit is the code that runs.
 
@@ -114,7 +117,7 @@ npm run vectors   # regenerate cross implementation vectors
 import { deriveKeyTree, Signer } from '@quanta/sdk';
 
 // 32 bytes from a CSPRNG, backed up like a seed phrase.
-const tree = deriveKeyTree(master, { chainId: 33139, epoch: 0, height: 10 }); // 1024 signatures
+const tree = deriveKeyTree(master, { chainId: 33139, factory: '0x1b7Ab790793192c4DFaB318D46d0FE293F51d772', epoch: 0, height: 10 }); // 1024 signatures
 
 const signer = new Signer(tree, nextLeafFromDisk, async (next) => {
   await durablyStore(next); // must hit disk before resolving
@@ -129,24 +132,25 @@ Height 10 takes about 5 seconds in JavaScript, height 16 would take minutes. The
 
 ```sh
 cd native && cargo build --release
-./target/release/quanta-keygen 33139 0 16 leaves.bin < master.hex   # chain id, epoch, height
+./target/release/quanta-keygen 33139 0x1b7Ab790793192c4DFaB318D46d0FE293F51d772 0 16 leaves.bin < master.hex   # chain id, factory, epoch, height
 ```
 
 The master secret is read from stdin so it stays out of shell history and process listings. Only public leaves are written. Load them in the SDK:
 
 ```ts
-const tree = loadKeyTree(master, { chainId: 33139, epoch: 0, height: 16 }, readFileSync('leaves.bin'));
+const id = { chainId: 33139, factory: '0x1b7Ab790793192c4DFaB318D46d0FE293F51d772', epoch: 0, height: 16 };
+const tree = loadKeyTree(master, id, readFileSync('leaves.bin'));
 ```
 
-`loadKeyTree` recomputes the first, last and a random sample of leaves in JavaScript and refuses the file if any of them differ.
+`loadKeyTree` recomputes the first, last and a random sample of leaves and refuses the file if any differ. That catches mistakes, not a deliberately planted leaf: only load leaf files from code you trust, or pass `Infinity` as the last argument to recompute every leaf.
 
-Deploy through `QuantaFactory.createAccount(root, pkSeed, height)` and point your bundler at the EntryPoint the factory was built with (v0.7 or v0.8).
+Deploy through `QuantaFactory.createAccount(root, pkSeed, height)`; operations call `executeUserOp` with `abi.encode(Call[])` after the selector and point your bundler at the EntryPoint the factory was built with (v0.7 or v0.8).
 
 ## Known limitations
 
 * Key generation in the browser is still JavaScript only. A WASM build of `native/` is the obvious next step.
-* Two restores from the same phrase started at the same moment could pick the same recovery leaf (about 1 in 500). Restore only when your devices are gone.
-* Every device is equally powerful. Per device limits or approvals are not built yet.
+* Two uncoordinated restores from the same phrase (two browsers, or retrying on another device after one seemed to fail) pick the same recovery leaf about 1 time in 4,000. Restore on one device and wait for it.
+* Every device can spend everything. Per device limits and delays on new devices are not built yet; the recovery key is protected from devices.
 * Contract deployment and bundler submission still pass through ECDSA EOAs you do not control. Those can not move your funds, but they can censor.
 * The wallet only sends APE for now. Tokens, NFTs and dapp connections are next.
 

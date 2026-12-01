@@ -28,27 +28,29 @@ Funds and permissions held by a `QuantaAccount`.
 
 ### Properties we claim
 
-1. **Only the account's keys authorise.** `execute`, `executeBatch`, `validateUserOp` only accept calls from the EntryPoint, and the EntryPoint only executes after `validateUserOp` returned success for a valid hash based signature over the user operation hash from a live key slot. `setKey` and `removeKey` only accept calls from the account itself.
+1. **Only the account's keys authorise.** `validateUserOp` and `executeUserOp` only accept calls from the EntryPoint, and the EntryPoint only executes after `validateUserOp` returned success for a valid hash based signature over the user operation hash from a live key slot. Key management functions only accept calls from the account itself during `executeUserOp`.
 2. **No on chain leaf reuse.** Within a slot a leaf is accepted at most once. `nextLeaf` only moves forward and is written in the validation phase, so it sticks even if execution reverts.
 3. **No shared counters.** Every slot (the recovery key and each device) has its own key tree and counter. Two devices can never race for the same one time key.
-4. **No key set reuse.** `usedSeeds` stops any key set from being installed twice, in any slot, under any root or height. Seeds are derived from the secret, chain id, height and epoch, the same inputs as the one time keys.
+4. **No key set reuse.** `usedSeeds` stops any key set from being installed twice, in any slot, under any root or height. Seeds are derived from the secret, chain id, factory, height and epoch, the same inputs as the one time keys.
 5. **Canonical signatures.** Only the canonical encoding is accepted; anything padded or malformed returns `SIG_VALIDATION_FAILED` instead of reverting. The root is bound into the Winternitz digest, so a signature never verifies against another tree.
 6. **Counterfactual address binding.** The recovery key is part of the CREATE2 init code hash, so nobody can deploy a different key at your predicted address. Devices are only ever added by a signed operation.
-7. **The account is always recoverable.** Slot 0 can be rotated but never removed.
+7. **The recovery key belongs to the phrase.** Only an operation signed by slot 0 can rotate slot 0 or remove all devices, and slot 0 can never be removed. A stolen device can spend, but it can not lock the phrase out or keep itself on the account after a restore.
+8. **No silent overwrites.** `addKey` only fills an empty slot. A device's key can only be replaced by that device (`rotateKey`) or removed.
+9. **Removal is immediate.** An operation signed by a slot that was removed earlier in the same bundle reverts in `executeUserOp`.
 
 ### What can still go wrong
 
 **Leaf reuse off chain.** If one key tree signs two different messages with the same leaf, an observer can combine the two signatures and forge new ones for that leaf. The design keeps every key tree on exactly one device:
 
 * Device keys come from a random secret generated on that device. It is never exported, so no other device can hold the same tree. If the device's storage is lost, the secret goes with it: the device can no longer sign, and its slot should be removed. Storage loss can never cause reuse.
-* The recovery key is the only tree that can exist in more than one place, because it comes from the phrase. It signs once at setup and once per restore. A restore signs at `nextLeaf + 32 +` a random offset below 512, and rotates the recovery key in the same operation, so a recovery tree signs at most twice in its life. Two restores started at the same moment collide with probability about 1 in 500; restore only when your devices are really gone.
-* Never restore a VM snapshot or disk image of a signing device.
+* The recovery key is the one tree that can exist in more than one place, because the phrase survives. It signs once at setup and once per restore. A restore signs at a uniformly random leaf of the 4,096 leaf recovery tree above `nextLeaf + 32`, and rotates the recovery key in the same operation, so a recovery tree signs at most twice in its life. Two uncoordinated restores (two browsers at once, or retrying on another device after one seemed to fail, which a malicious relayer can provoke) collide about once in 4,000; a collision lets whoever saw both signatures forge a recovery signature. Restore on one device and wait for it to finish.
+* Never restore a VM snapshot, disk image or browser profile backup of a signing device.
 
-**A device is compromised.** Every device can sign anything, including adding or removing other devices and rotating the recovery key. Remove a lost device from any other device; if all are gone, restore with the phrase and keep "remove all other devices" checked.
+**A device is compromised.** Every device can spend everything and add or remove other devices. It can not touch the recovery key. Remove a lost device from any other device; if a device was stolen, restore with the phrase, which removes every device in one operation. Linking asks for the password and warns before approving, because approving a device someone else controls hands them the account.
 
 **Collision on the message digest.** The Winternitz digest is 256 bits, so generic quantum collision search costs about 2^85. This matches SPHINCS+ level 1 style parameters and is not a practical concern, but it is the weakest number in the design.
 
-**Key exhaustion.** A tree of height h signs 2^h times. Rotate well before `remainingSignatures(slot)` hits zero, because the rotation itself needs a signature. The wallet keeps the last 4 leaves for that.
+**Key exhaustion.** A tree of height h signs 2^h times. Rotate well before `remainingSignatures(slot)` hits zero, because the rotation itself needs a signature. The wallet keeps the last 4 leaves of a device tree for that.
 
 **Liveness.** Bundlers, builders and the deployer of the factory are ECDSA keys. A quantum attacker controlling them can delay or censor your operations but can not move funds. Anyone can deploy your account just before your first operation, which makes that one operation fail (AA10). Nothing is lost beyond a burned leaf, and the next attempt is built without the deploy step.
 
@@ -56,21 +58,22 @@ Funds and permissions held by a `QuantaAccount`.
 
 ### The wallet (extension, web and installed mobile app)
 
-* **What a device stores.** Its own random secret, sealed with AES GCM under a key derived from the password with PBKDF2 SHA 256 at 600,000 iterations, plus public data: its key tree leaves, the address, the slot and leaf counters. Until setup lands it also holds the recovery phrase entropy, sealed the same way; it is wiped as soon as the chain shows this device registered.
+* **Who you trust for code.** The extension's code is fixed when it is installed. The website and the installed mobile app load their code from the server on each visit, so whoever controls the server or its Cloudflare account could ship code that steals the password and secret at the next unlock. Use the extension for anything that matters.
+* **What a device stores.** Its own random secret, sealed with AES GCM under a key derived from the password with PBKDF2 SHA 256 at 600,000 iterations (passwords of at least 12 characters), plus public data: its key tree leaves, the address, the slot and leaf counters. Until setup lands it also holds the recovery phrase entropy, sealed the same way; it is wiped only after the setup operation's own EntryPoint event shows it succeeded. Someone who copies a locked device's files can try passwords offline, so use a strong one.
 * **Vault binding.** Ciphertexts are bound (AES GCM associated data) to the account address, the recovery key and their purpose. The address is recomputed from the recovery key on unlock, so tampered storage can not swap the deposit address.
-* **Counters.** Leaf counters live in IndexedDB keyed by account and public seed. Every write is `max(stored, new)`, inside one Web Lock shared by every tab and window, and is committed with strict durability before the signature is computed. The wallet never signs below the on chain `nextLeaf`.
-* **Storage durability.** The extension stores everything in its own origin, which clearing browsing data does not touch. The web app asks for persistent storage; on iOS, add it to the home screen, which exempts it from eviction.
-* **Linking a device.** The link server relays only public data. The 12 character link code commits (60 bits) to the new device's public key, and the approving device checks the fetched key against it. The 6 character confirm code commits to the account address, slot and key; it is shown on the approving device and typed on the new one, never sent through the server, and the new device also checks the chain. A malicious server can stall a link but can not insert its own key or point the new device at an account it controls.
-* **Local checks.** The account address, the user operation hash and the receipt are computed or checked locally. The receipt comes from the EntryPoint event on chain, not from the relayer.
+* **Counters.** Leaf counters live in IndexedDB keyed by account and public seed. Every write is `max(stored, new)`, inside one Web Lock shared by every tab and window, and is committed with strict durability before the signature is computed. The wallet never signs below the on chain `nextLeaf`. Writes to the stored wallet also happen under that lock and check it is still the same wallet.
+* **Storage durability.** The extension stores everything in its own origin with `unlimitedStorage`; clearing browsing data does not touch it, uninstalling does. The web app asks for persistent storage and warns when the browser refuses. On iOS, install it to the home screen; deleting the home screen app deletes its storage.
+* **Linking a device.** The new device shows a 20 character code: a 60 bit commitment to its public key, and a 40 bit secret that never touches the server. The approving device checks the key it fetches against the commitment, registers it in an empty slot, and shows a 6 character confirm code keyed with the secret over (account, slot, key). The new device accepts only an offer whose confirm code matches what the user typed, and checks the address and the chain. The server can stall a link but can not insert its own key or point the new device at another account. All codes hash bytes, never hex strings.
+* **Local checks.** The account address, the user operation hash and the receipt are computed or checked locally. The receipt comes from the EntryPoint event on chain, not from the relayer. The signer refuses an operation in another slot's nonce lane.
 * **Fees.** Gas limits suggested by the relayer are capped before signing, and the review screen shows the most the fee can be.
-* **Nonces.** Each slot uses its own sequential nonce lane, so a retry from one device replaces its earlier operation instead of paying twice, and devices never block each other.
-* **Content Security Policy.** The site and the extension run under a strict CSP with no third party scripts and `frame-ancestors 'none'`.
+* **Chain reads.** Balances, device lists and counters come from the public ApeChain RPC. A lying RPC can make the app refuse to sign or burn a device's counter (a denial of service); it can not make the app reuse a leaf or sign something other than what was reviewed.
+* **Content Security Policy.** The site and the extension run under a strict CSP with no third party scripts; the extension may only connect to the ApeChain RPC and the API.
 
-Platform risks: a malicious browser extension, or an XSS bug in the wallet's origin, can read the decrypted secret while the wallet is unlocked. It locks after 15 minutes idle.
+Platform risks: a malicious browser extension can read the decrypted secret from the website (not from the Quanta extension) while the wallet is unlocked. It locks after 15 minutes idle.
 
 ### The relayer
 
-The relayer runs as a Cloudflare Worker with one Durable Object holding all of its state, under a dedicated ECDSA key with a small float. That key only pays gas and is refunded by the EntryPoint per operation. Worst cases are censorship, delay, or the relayer losing its float to griefing: an operation that passes simulation and then fails on chain costs the relayer the gas of a reverted `handleOps`. Relaying only Quanta accounts, whose validation depends only on their own storage, simulating immediately before each send, a per account lock and a single submission queue keep that narrow. A Cloudflare rate limit sits in front.
+The relayer runs as a Cloudflare Worker with one Durable Object holding all of its state, under a dedicated ECDSA key with a small float. That key only pays gas and is refunded by the EntryPoint per operation. Worst cases are censorship, delay, or the relayer losing its float to griefing: an operation that passes simulation and then fails on chain costs the relayer the gas of a reverted `handleOps`. Relaying only Quanta accounts, simulating before each send, one pending operation per account and slot, and a capped broadcast queue keep that narrow. The Worker rejects non JSON and oversized bodies before reading them, which also stops other websites from driving the API through visitors' browsers, and a Cloudflare rate limit keyed per IPv4 address or IPv6 /64 sits in front. The link mailbox keeps only public data, at most four offers per code, at most 5,000 live entries, and sweeps expired ones on a timer.
 
 ## Out of scope
 

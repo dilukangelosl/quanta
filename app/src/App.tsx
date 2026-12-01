@@ -292,17 +292,19 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [expected, setExpected] = useState<string | null>(null);
+  const [unactivated, setUnactivated] = useState<{ pw: string } | null>(null);
   const replacing = expected !== null;
   const valid = W.isValidMnemonic(phrase);
   useEffect(() => void W.walletId().then(setExpected), []);
 
-  async function finish(pw: string) {
+  async function finish(pw: string, allowNew = false) {
     setBusy(true);
     setError('');
     try {
-      onDone(await W.restoreWallet(phrase, pw, expected));
+      onDone(await W.restoreWallet(phrase, pw, expected, allowNew));
     } catch (e) {
       setError(message(e));
+      setUnactivated((e as { noAccount?: string }).noAccount ? { pw } : null);
       setBusy(false);
     }
   }
@@ -311,6 +313,19 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
 
   return (
     <Card title="Restore with recovery phrase">
+      {unactivated && (
+        <div className="note">
+          <p className="error">{error}</p>
+          <div className="row">
+            <button type="button" className="secondary" onClick={() => (setUnactivated(null), setError(''))}>
+              Check the words again
+            </button>
+            <button type="button" onClick={() => finish(unactivated.pw, true)}>
+              It is a wallet I never activated
+            </button>
+          </div>
+        </div>
+      )}
       {replacing && <p className="warn">This replaces the wallet stored on this device.</p>}
       <label>
         Recovery phrase

@@ -98,7 +98,7 @@ export const publicClient = createPublicClient({ chain: apeChain, transport: htt
 const crossCheck = createPublicClient({ chain: apeChain, transport: http('https://apechain.drpc.org') });
 const bundler = createBundlerClient({
   client: publicClient,
-  transport: http(`${API}/api/relay`),
+  transport: http(`${API}/api/relay`, { fetchOptions: { headers: { 'x-quanta': '1' } } }),
   userOperation: {
     // ApeChain's base fee barely moves and priority fees are ignored, so the
     // default 2x headroom only inflates the prefund the account must hold.
@@ -188,7 +188,8 @@ const normalize = (m: string) => m.trim().toLowerCase().split(/\s+/).join(' ');
 const keyId = (epoch: number, height = HEIGHT): KeyId => ({ chainId: apeChain.id, factory: FACTORY, epoch, height });
 const pub = (t: KeyTree): DeviceKey => ({ root: bytesToHex(t.root), pkSeed: bytesToHex(t.pkSeed), height: t.height });
 const randomBelow = (n: number) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
-const json = { 'content-type': 'application/json' };
+// The custom header makes any cross site request need a preflight, which the API refuses.
+const json = { 'content-type': 'application/json', 'x-quanta': '1' };
 
 export const newMnemonic = () => generateMnemonic(wordlist, 256);
 export const isValidMnemonic = (m: string) => validateMnemonic(normalize(m), wordlist);
@@ -441,11 +442,11 @@ export function createWallet(mnemonic: string, password: string, expected: strin
 }
 
 /** Restore from the phrase onto this device: removes every other device and rotates the recovery key. */
-export function restoreWallet(mnemonic: string, password: string, expected: string | null) {
-  return setUp(mnemonic, password, true, expected);
+export function restoreWallet(mnemonic: string, password: string, expected: string | null, allowNew = false) {
+  return setUp(mnemonic, password, true, expected, allowNew);
 }
 
-async function setUp(mnemonic: string, password: string, restore: boolean, expected: string | null): Promise<Session> {
+async function setUp(mnemonic: string, password: string, restore: boolean, expected: string | null, allowNew = false): Promise<Session> {
   const master = mnemonicToEntropy(normalize(mnemonic), wordlist);
   const rec0 = await tree(master, 0, RECOVERY_HEIGHT);
   const recovery = pub(rec0.tree);
@@ -457,7 +458,16 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
   let chainNext = 0;
   if (restore) {
     let next = 0;
-    if (await deployedAgreed(address)) {
+    const exists = await deployedAgreed(address);
+    // A mistyped word can still pass the checksum and lead to a different,
+    // empty account. Restoring one that was never activated needs a yes.
+    if (!exists && !allowNew) {
+      throw Object.assign(
+        new Error(`No activated account belongs to this phrase. It would restore ${address}. Check every word; if this is a wallet you created and never activated, confirm below.`),
+        { noAccount: address },
+      );
+    }
+    if (exists) {
       const [root, pkSeed, nextLeaf] = await readKey(address, 0);
       // A restore picks its leaf from this counter, so both providers must agree on it.
       const [, otherSeed, otherNext] = await readKey(address, 0, crossCheck);
@@ -493,11 +503,13 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
   // Everything that can fail is done; only now replace what is stored.
   // A restore after a crash: the recovery counter here may have lost its last write.
   await skipAfterCrash(address, null, [bytesToHex(rec.tree.pkSeed)]);
+  const before = (await load())?.address;
   await replaceWallet(expected, async () => {
     await raiseFloor(address, bytesToHex(rec.tree.pkSeed), leaf);
     await save(stored);
   });
-  await kvSet('activity', []);
+  // Same account again: keep its records, which still guard against paying twice.
+  if (!before || !same(before, address)) await kvSet('activity', []);
   startHeartbeat();
   return {
     address,
@@ -540,7 +552,7 @@ export interface LinkOffer {
  * swapped it, and whoever approves the code would be approving them.
  */
 export async function pollLink(id: string, device: NewDevice, secret: string): Promise<LinkOffer[]> {
-  const res = await fetch(`${API}/api/pair/${id}`);
+  const res = await fetch(`${API}/api/pair/${id}`, { headers: { 'x-quanta': '1' } });
   if (!res.ok) return [];
   const body = (await res.json().catch(() => ({}))) as { key?: DeviceKey; mac?: Hex; offers?: unknown };
   const key = pub(device.tree);
@@ -592,10 +604,11 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
     leaves: b64(device.leaves),
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
   };
+  const before = (await load())?.address;
   await replaceWallet(expected, async () => {
     await save(stored);
   });
-  await kvSet('activity', []);
+  if (!before || !same(before, offer.address)) await kvSet('activity', []);
   startHeartbeat();
   return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
 }
@@ -613,7 +626,7 @@ export async function fetchLink(typedCode: string): Promise<PendingLink> {
   const secret = parseLinkCode(typedCode);
   if (!secret) throw new Error('That code is incomplete or has a typo. Check all 20 characters on the new device.');
   const id = mailboxId(secret);
-  const res = await fetch(`${API}/api/pair/${id}`);
+  const res = await fetch(`${API}/api/pair/${id}`, { headers: { 'x-quanta': '1' } });
   if (!res.ok) throw new Error('No device is waiting with that code. Codes expire after 10 minutes.');
   const body = (await res.json().catch(() => null)) as { key: DeviceKey; mac: Hex; offers?: unknown[] } | null;
   if (!body?.key) throw new Error('The link server returned an unexpected answer. Try again.');
@@ -999,7 +1012,7 @@ function friendly(e: unknown): Error {
   if (text.includes('AA21')) return new Error('Not enough APE to cover the network fee.');
   if (text.includes('AA22')) return new Error('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
   if (text.includes('AA25')) return new Error('Another transaction from this device is in flight. Try again shortly.');
-  if (/AA3\d|paymaster/i.test(text)) return new Error('PAYMASTER: the free recovery reset is not available right now.');
+  if (/AA3\d/.test(text)) return new Error('PAYMASTER: the free recovery reset is not available right now.');
   if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
   if (/rate limited/.test(text)) return new Error('Too many requests. Wait a minute and try again.');
   // Temporary: never a reason to fund an account a thief may still sweep.
@@ -1120,7 +1133,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   }
   // If the chain nonce skips past an operation of ours still pending in this
   // lane, a second provider has to confirm it before we sign a new one.
-  await refuseSurprise(op.nonce);
+  await refuseSurprise(await agreedNonce(op.sender, op.nonce));
   const lane = op.nonce >> 64n;
   const skipped = (await activity()).some(
     (a) => a.status === 'pending' && a.nonce !== undefined && BigInt(a.nonce) >> 64n === lane && BigInt(a.nonce) < op.nonce,
@@ -1133,7 +1146,8 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   const maxFee = (op.preVerificationGas + op.verificationGasLimit + op.callGasLimit) * op.maxFeePerGas;
   // Refuse here, before a leaf is spent, what the EntryPoint would refuse later.
   if (paidByPaymaster) {
-    if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new Error('PAYMASTER: network fees are too high for the free recovery reset.');
+    // Passing: wait for fees to fall rather than move to a reset a thief can race.
+    if (op.maxFeePerGas > PAYMASTER_MAX_FEE) throw new Error('Network fees are too high for the free recovery reset right now. Try again later.');
   } else {
     const [balance, deposit] = await Promise.all([
       publicClient.getBalance({ address: session.address }),
@@ -1151,6 +1165,20 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
  * sent (refused, or unknown and not yet shown) whose nonce is below the next
  * one did land. Say so once, and sign nothing until the user has seen it.
  */
+/**
+ * The lane's next nonce, only when both providers agree on it: one lying read
+ * can neither make a refused record look landed (stalling retries) nor hide
+ * one that did land (inviting a second payment). On disagreement nothing is
+ * signed and no record changes.
+ */
+async function agreedNonce(sender: Address, primary: bigint) {
+  const other = await crossCheck
+    .readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [sender, primary >> 64n] })
+    .catch(() => undefined);
+  if (other !== primary) throw new Error('The two network providers disagree about this account. Try again shortly.');
+  return primary;
+}
+
 async function refuseSurprise(nonce: bigint) {
   const lane = nonce >> 64n;
   const list = await activity();
@@ -1182,10 +1210,11 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
   // nor a second tab can ever sign and send the same operation twice.
   const a: Activity = { ...entry, userOpHash, nonce: op.nonce.toString(), time: Date.now(), status: 'pending' };
   await reconcile({ address: op.sender } as Session).catch(() => {});
+  const agreed = await agreedNonce(op.sender, op.nonce);
   await withSigner(async () => {
     // Again under the lock: a refused operation may have landed while the
     // review was open.
-    await refuseSurprise(op.nonce);
+    await refuseSurprise(agreed);
     const list = await activity();
     // The same operation again (fees and gas often repeat exactly) may be
     // signed afresh, at a new leaf, if the earlier attempt was refused, or is
@@ -1194,7 +1223,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
     const prior = list.find((x) => x.userOpHash === userOpHash);
     if (prior) {
       let retry = prior.status === 'refused';
-      if (!retry && prior.status === 'pending' && Date.now() - prior.time > PENDING_HOLD_MS) {
+      if (!retry && (prior.status === 'unknown' || (prior.status === 'pending' && Date.now() - prior.time > PENDING_HOLD_MS))) {
         const lane = op.nonce >> 64n;
         const seen = await Promise.all(
           [publicClient, crossCheck].map((c) =>

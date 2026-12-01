@@ -20,3 +20,4 @@ out/
 !.env.example
 
 node_modules/
+native/target/

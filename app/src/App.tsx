@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { BaseError, formatEther, getAddress, isAddress, parseEther, type Address } from 'viem';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { formatEther, getAddress, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
 import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
@@ -12,12 +12,11 @@ const LINK_LISTEN_MS = 30 * 60_000; // an answered link lives 15 minutes past it
 async function afterLock(fn: () => Promise<W.Session>) {
   const gen = W.lockCount();
   const s = await fn();
-  if (W.lockCount() !== gen) throw (W.wipe(s), new Error('The wallet was locked. Unlock it and try again.'));
+  if (W.lockCount() !== gen) throw (W.wipe(s), new W.WalletError('The wallet was locked. Unlock it and try again.'));
   return s;
 }
 
-const message = (e: unknown) =>
-  e instanceof BaseError || !(e instanceof Error) ? 'The network did not answer as expected. Try again shortly.' : e.message;
+const message = (e: unknown) => (e instanceof W.WalletError ? e.message : 'The network did not answer as expected. Try again shortly.');
 
 const EXPLORER = 'https://apescan.io';
 const IDLE_LOCK_MS = 15 * 60_000;
@@ -56,14 +55,19 @@ export default function App() {
     }
     // Locked while syncing: wipe only what came back; touch nothing else.
     if (W.lockCount() !== gen) return W.wipe(s);
-    if (status) setStatus(status);
+    setStatus(status); // unknown after a failed sync, never a stale value
     setSyncError(error);
     setSession(s);
     setView('home');
   }, []);
 
+  // Lock straight away, not inside a state updater React may run later.
+  const live = useRef<W.Session | null>(null);
+  useEffect(() => void (live.current = session), [session]);
   const lock = useCallback(() => {
-    setSession((s) => (W.lock(s), null));
+    W.lock(live.current);
+    live.current = null;
+    setSession(null);
     setView('unlock');
   }, []);
 

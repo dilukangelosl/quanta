@@ -14,12 +14,12 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 | --- | --- | --- |
 | ApeChain (33139) | QuantaFactory v5.1 | [`0xfFf139c0686507b29070c40629B8b4811E839096`](https://apescan.io/address/0xfFf139c0686507b29070c40629B8b4811E839096#code) |
 | ApeChain (33139) | QuantaPaymaster v5.4 | [`0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3`](https://apescan.io/address/0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3#code) |
-| ApeChain (33139) | QuantaRescue v5.5 | [`0xa144c4F1aC431cC37eCA21c48dAd8B07B7AD03b4`](https://apescan.io/address/0xa144c4F1aC431cC37eCA21c48dAd8B07B7AD03b4#code) |
+| ApeChain (33139) | QuantaRescue v5.9 | [`0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59`](https://apescan.io/address/0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
 Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0xfFf139c0686507b29070c40629B8b4811E839096). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 
-Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`, v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772` and v5 `0xF573220D418612B14fF2008C26c4f391EfE93B7d`. Retired paymasters: v5.2 `0xe258678e675a73B51ad8bdB41567788e5d189913` and v5.3 `0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f` (their leftover deposits are not used by the app). Retired rescue helper: v5.1 `0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673`. Their accounts keep working on chain, but the current wallet does not open them.
+Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`, v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772` and v5 `0xF573220D418612B14fF2008C26c4f391EfE93B7d`. Retired paymasters: v5.2 `0xe258678e675a73B51ad8bdB41567788e5d189913` and v5.3 `0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f` (their leftover deposits are not used by the app). Retired rescue helpers: v5.1 `0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673` and v5.5 `0xa144c4F1aC431cC37eCA21c48dAd8B07B7AD03b4`. Their accounts keep working on chain, but the current wallet does not open them.
 
 The wallet is live at https://quanta.blocklabsstudio.com (a Cloudflare Worker that also runs the relayer).
 
@@ -93,7 +93,7 @@ Validation costs roughly 205k gas, plus about 2.7k calldata bytes for the signat
 | `src/QuantaAccount.sol` | The ERC 4337 account, one key slot per device |
 | `src/QuantaFactory.sol` | CREATE2 factory used as the initCode factory |
 | `src/QuantaPaymaster.sol` | Pays for a recovery key's reset of every device, once per account every 30 days |
-| `src/QuantaRescue.sol` | Tops up a deposit and runs one operation atomically; the relayer sends paid resets through it |
+| `src/QuantaRescue.sol` | Brings a deposit up to one operation's prefund on chain and runs it atomically; the relayer sends paid resets through it |
 | `sdk/` | TypeScript key generation, signing and the stateful `Signer` |
 | `native/` | Rust `quanta-keygen`, parallel key tree derivation for large trees |
 | `app/` | The wallet (web, installable on mobile, and the Chrome extension) |

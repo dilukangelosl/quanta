@@ -8,8 +8,11 @@ export interface Store {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<unknown>;
-  list<T>(prefix: string): Promise<Map<string, T>>;
+  /** One page of keys with this prefix, in key order, starting after `after`. */
+  list<T>(prefix: string, limit: number, after?: string): Promise<Map<string, T>>;
 }
+
+const PAGE = 256;
 
 const TTL_MS = 15 * 60_000;
 // Entries stay as tombstones this long after they expire, so a mailbox id can
@@ -42,28 +45,49 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
     return (await store.get<number>('meta:count')) ?? 0;
   }
 
+  /** Iterate every key with a prefix, one bounded page at a time. */
+  async function* each<T>(prefix: string) {
+    let after: string | undefined;
+    for (;;) {
+      const page = await store.list<T>(prefix, PAGE, after);
+      for (const entry of page) yield entry;
+      if (page.size < PAGE) return;
+      after = [...page.keys()].pop();
+    }
+  }
+
+  /**
+   * Expired links become small tombstones (`used:<id>` = time), so an id can
+   * never be claimed twice; tombstones go after a day. Counts are rebuilt from
+   * live links only. Always reschedules, so a failed run never leaves the
+   * counters stuck.
+   */
   async function sweep() {
-    const all = await store.list<Entry>('pair:');
-    let live = 0;
-    const perClient = new Map<string, number>();
-    const bump = (k: string) => perClient.set(k, (perClient.get(k) ?? 0) + 1);
-    for (const [k, e] of all) {
-      if (Date.now() - e.at > KEEP_MS) {
-        await store.delete(k);
-      } else if (!expired(e)) {
-        live++;
-        bump(e.client);
-        const n = net48(e.client);
-        if (n) bump(n);
+    try {
+      let live = 0;
+      const perClient = new Map<string, number>();
+      const bump = (k: string) => perClient.set(k, (perClient.get(k) ?? 0) + 1);
+      for await (const [k, e] of each<Entry>('pair:')) {
+        if (expired(e)) {
+          await store.put(`used:${k.slice(5)}`, e.at);
+          await store.delete(k);
+        } else {
+          live++;
+          bump(e.client);
+          const n = net48(e.client);
+          if (n) bump(n);
+        }
       }
+      for await (const [k, at] of each<number>('used:')) if (Date.now() - at > KEEP_MS) await store.delete(k);
+      await store.put('meta:count', live);
+      for await (const [k] of each<number>('client:')) {
+        const n = perClient.get(k.slice('client:'.length)) ?? 0;
+        if (n) await store.put(k, n);
+        else await store.delete(k);
+      }
+    } finally {
+      await schedule(Date.now() + TTL_MS);
     }
-    await store.put('meta:count', live);
-    for (const [k] of await store.list<number>('client:')) {
-      const n = perClient.get(k.slice('client:'.length)) ?? 0;
-      if (n) await store.put(k, n);
-      else await store.delete(k);
-    }
-    if (all.size) await schedule(Date.now() + TTL_MS);
   }
 
   /** `client` is the caller's rate limit identity, set by the Worker. */
@@ -76,8 +100,7 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       if (typeof b?.id !== 'string' || !isMailboxId(b.id) || !isKey(b.key) || !hex(b.mac, 32)) return json(400, { error: 'bad request' });
       const key = cleanKey(b.key);
       // Never reuse an id, live or expired.
-      const existing = await store.get<Entry>(`pair:${b.id}`);
-      if (existing) return json(409, { error: 'id taken' });
+      if ((await store.get(`pair:${b.id}`)) || (await store.get(`used:${b.id}`))) return json(409, { error: 'id taken' });
       const n = await count();
       if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
       const mine = (await store.get<number>(`client:${client}`)) ?? 0;
@@ -88,7 +111,7 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       await store.put(`client:${client}`, mine + 1);
       if (block) await store.put(`client:${block}`, mine48 + 1);
       await store.put('meta:count', n + 1);
-      if (n === 0) await schedule(Date.now() + TTL_MS);
+      await schedule(Date.now() + TTL_MS);
       return json(200, { id: b.id });
     }
     if (!isMailboxId(code)) return json(404, { error: 'not found' });

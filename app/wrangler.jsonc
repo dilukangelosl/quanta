@@ -14,9 +14,15 @@
     "run_worker_first": ["/api/*"]
   },
   "durable_objects": {
-    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
+    "bindings": [
+      { "name": "RELAY", "class_name": "Relay" },
+      { "name": "MAILBOX", "class_name": "Mailbox" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Relay"] },
+    { "tag": "v2", "new_sqlite_classes": ["Mailbox"] }
+  ],
   "ratelimits": [{ "name": "LIMITER", "namespace_id": "33139", "simple": { "limit": 60, "period": 60 } }],
   "observability": { "enabled": true }
   // RELAYER_PRIVATE_KEY is a secret: wrangler secret put RELAYER_PRIVATE_KEY

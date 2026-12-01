@@ -53,6 +53,8 @@ const UNDEPLOYED_CALL_GAS = 400_000n;
 // Canonical Quanta signature: 32 * (6 + 67 + height), height at most 20.
 const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
+const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
+const MAX_CALLDATA_BYTES = 8 * 1024;
 // Room the handleOps transaction needs beyond the op's own limits: EntryPoint
 // bookkeeping, the 63/64 rule and the refund. Without it an op that burns its
 // whole call gas could run the outer transaction out of gas at our expense.
@@ -166,9 +168,18 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           }
         : {}),
     };
-    if (op.paymaster && (op.paymasterVerificationGasLimit! > 100_000n || op.paymasterPostOpGasLimit! > 100_000n || op.paymasterData !== '0x')) {
+    if (
+      op.paymaster &&
+      (op.paymasterVerificationGasLimit! > 150_000n ||
+        op.paymasterPostOpGasLimit! < 50_000n ||
+        op.paymasterPostOpGasLimit! > 100_000n ||
+        op.paymasterData !== '0x' ||
+        op.maxPriorityFeePerGas !== 0n)
+    ) {
       throw new RpcError('bad paymaster fields');
     }
+    // Big call data only costs us; nothing a Quanta wallet sends comes close.
+    if ((op.callData.length - 2) / 2 > MAX_CALLDATA_BYTES) throw new RpcError('call data too large');
     if ((op.signature.length - 2) / 2 > MAX_SIGNATURE_BYTES) throw new RpcError('signature too long');
     if (op.factory && op.factoryData === '0x') throw new RpcError('bad factoryData');
     if (op.maxFeePerGas >= 1n << 128n || op.maxPriorityFeePerGas >= 1n << 128n) throw new RpcError('bad fees');
@@ -291,6 +302,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     }
     const reset = isRecoveryReset(op);
     if (op.paymaster && !reset) throw new RpcError('the paymaster only pays for recovery resets');
+    // The paymaster pays preVerificationGas in full; never let it be padded.
+    if (op.paymaster && op.preVerificationGas > preVerificationGas(op) + 10_000n) throw new RpcError('preVerificationGas too high');
+    if (reset && ((await store.get<number>(`resetfail:${op.sender.toLowerCase()}`)) ?? 0) > Date.now()) {
+      throw new RpcError('a recent recovery reset for this account failed; try again in an hour', -32000);
+    }
     const key = op.sender.toLowerCase();
     const slot = op.nonce >> 64n;
     if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', -32000);
@@ -323,13 +339,19 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // deployment), the account's nonce in this lane and its EntryPoint
       // deposit. If anything lands first that changes them, the sequencer drops
       // ours without charging gas.
-      const accountSlot = deployed ? keyWord(slot, 2n) : keyWord(0n, 0n);
+      // The whole signing key (root, seed, counter word) or, before
+      // deployment, the empty recovery slot; the lane's nonce; the deposit that
+      // pays: the paymaster's for a paid reset, the account's otherwise.
+      const accountSlots = deployed ? [keyWord(slot, 0n), keyWord(slot, 1n), keyWord(slot, 2n)] : [keyWord(0n, 0n)];
+      const payer = op.paymaster ? (PAYMASTER as Address) : op.sender;
+      const pinned: Record<Hex, Hex> = {};
+      for (const w of accountSlots) pinned[w] = await word(op.sender, w);
       const condition = {
         knownAccounts: {
-          [op.sender]: { [accountSlot]: await word(op.sender, accountSlot) },
+          [op.sender]: pinned,
           [entryPoint07Address]: {
             [nonceWord(op.sender, slot)]: await word(entryPoint07Address, nonceWord(op.sender, slot)),
-            [depositWord(op.sender)]: await word(entryPoint07Address, depositWord(op.sender)),
+            [depositWord(payer)]: await word(entryPoint07Address, depositWord(payer)),
           },
         },
       };
@@ -386,9 +408,13 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         .then(async (r) => {
           // A relayed transaction that reverted cost us gas: refuse that signing
           // key and that client for a week (recovery resets excepted).
-          if (r.status !== 'success' && !reset) {
-            await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
-            await store.put(`ban:${client}`, Date.now() + BAN_MS);
+          if (r.status !== 'success') {
+            if (reset) {
+              await store.put(`resetfail:${key}`, Date.now() + RESET_COOLDOWN_MS);
+            } else {
+              await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
+              await store.put(`ban:${client}`, Date.now() + BAN_MS);
+            }
           }
         })
         .catch(() => {})

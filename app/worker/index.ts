@@ -8,6 +8,7 @@ import { createPairing } from '../relayer/pairing.ts';
 
 interface Env {
   RELAY: DurableObjectNamespace<Relay>;
+  MAILBOX: DurableObjectNamespace<Mailbox>;
   ASSETS: { fetch(req: Request): Promise<Response> };
   LIMITER: { limit(o: { key: string }): Promise<{ success: boolean }> };
   RELAYER_PRIVATE_KEY: string;
@@ -60,12 +61,38 @@ async function readCapped(req: Request) {
 export class Relay extends DurableObject<Env> {
   // Built on first use, so a missing relayer key never takes the mailbox down.
   #relay?: ReturnType<typeof createRelayer>;
+  async fetch(req: Request) {
+    const url = new URL(req.url);
+    let body: unknown = null;
+    if (req.method === 'POST') {
+      const text = await readCapped(req);
+      if (text === null) return reply(413, { error: 'too large' });
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return reply(400, { error: 'bad json' });
+      }
+    }
+    if (url.pathname === '/api/relay' && req.method === 'POST') {
+      if (!body || Array.isArray(body)) return reply(200, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
+      this.#relay ??= createRelayer(this.env, {
+        get: (k) => this.ctx.storage.get(k),
+        put: (k, v) => this.ctx.storage.put(k, v),
+      });
+      return reply(200, await this.#relay(body as never, req.headers.get('x-quanta-client') ?? 'unknown'));
+    }
+    return reply(404, { error: 'not found' });
+  }
+}
+
+/** The device link mailbox, in its own Durable Object so a flood can not touch the relayer. */
+export class Mailbox extends DurableObject<Env> {
   pairing = createPairing(
     {
       get: (k) => this.ctx.storage.get(k),
       put: (k, v) => this.ctx.storage.put(k, v),
       delete: (k) => this.ctx.storage.delete(k),
-      list: (prefix) => this.ctx.storage.list({ prefix }),
+      list: (prefix, limit, after) => this.ctx.storage.list({ prefix, limit, ...(after ? { startAfter: after } : {}) }),
     },
     async (at) => {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(at);
@@ -88,19 +115,8 @@ export class Relay extends DurableObject<Env> {
         return reply(400, { error: 'bad json' });
       }
     }
-    if (url.pathname === '/api/relay' && req.method === 'POST') {
-      if (!body || Array.isArray(body)) return reply(200, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
-      this.#relay ??= createRelayer(this.env, {
-        get: (k) => this.ctx.storage.get(k),
-        put: (k, v) => this.ctx.storage.put(k, v),
-      });
-      return reply(200, await this.#relay(body as never, req.headers.get('x-quanta-client') ?? 'unknown'));
-    }
-    if (url.pathname === '/api/pair' || url.pathname.startsWith('/api/pair/')) {
-      const r = await this.pairing.pair(req.method, url.pathname, body, req.headers.get('x-quanta-client') ?? 'unknown');
-      return reply(r.status, r.body);
-    }
-    return reply(404, { error: 'not found' });
+    const r = await this.pairing.pair(req.method, url.pathname, body, req.headers.get('x-quanta-client') ?? 'unknown');
+    return reply(r.status, r.body);
   }
 }
 
@@ -124,6 +140,10 @@ export default {
     }
     const headers = new Headers(req.headers);
     headers.set('x-quanta-client', who);
-    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(new Request(req, { headers }));
+    const forwarded = new Request(req, { headers });
+    if (url.pathname === '/api/pair' || url.pathname.startsWith('/api/pair/')) {
+      return env.MAILBOX.get(env.MAILBOX.idFromName('main')).fetch(forwarded);
+    }
+    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(forwarded);
   },
 };

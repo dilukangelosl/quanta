@@ -21,7 +21,8 @@ function relayer(env: Record<string, string>): Plugin {
           get: async (k) => mem.get(k) as never,
           put: async (k, v) => void mem.set(k, v),
           delete: async (k) => mem.delete(k),
-          list: async (prefix) => new Map([...mem].filter(([k]) => k.startsWith(prefix))) as never,
+          list: async (prefix, limit, after) =>
+            new Map([...mem].filter(([k]) => k.startsWith(prefix) && (!after || k > after)).sort().slice(0, limit)) as never,
         },
       );
       const readBody = async (req: import('node:http').IncomingMessage) => {
@@ -33,6 +34,12 @@ function relayer(env: Record<string, string>): Plugin {
         return body;
       };
       server.middlewares.use('/api/pair', async (req, res) => {
+        // Same gate as production: a JSON content type forces a CORS preflight,
+        // so other websites can not drive a local relayer holding a real key.
+        if (req.method === 'POST' && !String(req.headers['content-type'] ?? '').startsWith('application/json')) {
+          res.statusCode = 415;
+          return void res.end();
+        }
         const text = await readBody(req);
         let body: unknown = null;
         try {
@@ -46,6 +53,12 @@ function relayer(env: Record<string, string>): Plugin {
         res.end(JSON.stringify(r.body));
       });
       server.middlewares.use('/api/relay', async (req, res) => {
+        // Same gate as production: a JSON content type forces a CORS preflight,
+        // so other websites can not drive a local relayer holding a real key.
+        if (req.method === 'POST' && !String(req.headers['content-type'] ?? '').startsWith('application/json')) {
+          res.statusCode = 415;
+          return void res.end();
+        }
         let body = '';
         for await (const chunk of req) {
           body += chunk;

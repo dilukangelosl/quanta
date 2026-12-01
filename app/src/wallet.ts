@@ -124,6 +124,10 @@ interface Setup {
   chainNext: number;
   /** Restore: remove every device, then rotate the recovery key and add this device. */
   restore: boolean;
+  /** Public seed of the recovery tree that signs, and of the next 32 epochs: lets the
+   *  app follow setup without decrypting the phrase. Absent in wallets set up before v5.12. */
+  pkSeed?: Hex;
+  next?: Hex[];
 }
 
 interface Stored {
@@ -164,7 +168,8 @@ export interface Session {
   recovery: DeviceKey;
   /** Ciphertext of this device's vault: identifies the stored wallet across tabs. */
   vaultId: string;
-  setup?: { master: Uint8Array; tree: KeyTree; epoch: number; leaf: number; restore: boolean; chainNext: number };
+  /** The phrase and its tree are only decrypted inside finishSetup, never at unlock. */
+  setup?: { master?: Uint8Array; tree?: KeyTree; epoch: number; leaf: number; restore: boolean; chainNext: number; pkSeed: Hex; next: Hex[] };
 }
 
 export interface Device {
@@ -225,6 +230,12 @@ async function tx<T>(store: 'floor' | 'kv', mode: IDBTransactionMode, fn: (s: ID
 const kvGet = <T>(k: string) => tx('kv', 'readonly', (s) => s.get(k)) as Promise<T | undefined>;
 const kvSet = (k: string, v: unknown) => tx('kv', 'readwrite', (s) => s.put(v, k));
 const load = () => kvGet<Stored>('wallet');
+
+/** Public seeds of the recovery tree at this epoch and the next 32. */
+function setupSeeds(master: Uint8Array, epoch: number) {
+  const seed = (e: number) => bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT)));
+  return { pkSeed: seed(epoch), next: Array.from({ length: 32 }, (_, i) => seed(epoch + 1 + i)) };
+}
 const save = (s: Stored) => kvSet('wallet', s);
 
 export const hasWallet = async () => (await load()) !== undefined;
@@ -498,7 +509,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     epoch: 0,
     leaves: b64(device.leaves),
     vault: await seal(device.secret, password, bindingOf(id, 'device')),
-    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, restore, chainNext },
+    setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, restore, chainNext, ...setupSeeds(master, recEpoch) },
   };
   // Everything that can fail is done; only now replace what is stored.
   // A restore after a crash: the recovery counter here may have lost its last write.
@@ -519,7 +530,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     secret: device.secret,
     recovery,
     vaultId: stored.vault.ct,
-    setup: { master, tree: rec.tree, epoch: recEpoch, leaf, restore, chainNext },
+    setup: { epoch: recEpoch, leaf, restore, chainNext, ...setupSeeds(master, recEpoch) },
   };
 }
 
@@ -677,14 +688,21 @@ export async function unlock(password: string): Promise<Session> {
     vaultId: s.vault.ct,
   };
   if (s.setup) {
-    const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
+    let { pkSeed, next } = s.setup;
+    if (!pkSeed || !next) {
+      // Set up before v5.12: work out the public seeds once and store them.
+      const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
+      ({ pkSeed, next } = setupSeeds(master, s.setup.epoch));
+      master.fill(0);
+      await update(session, (x) => x.setup && ((x.setup.pkSeed = pkSeed), (x.setup.next = next)));
+    }
     const { leaf, restore, epoch, chainNext } = s.setup;
-    session.setup = { master, tree: loadKeyTree(master, keyId(epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4), epoch, leaf, restore, chainNext };
+    session.setup = { epoch, leaf, restore, chainNext, pkSeed: pkSeed!, next: next! };
   }
   // Every unlocked tab keeps a heartbeat. One that stopped without closing
   // cleanly means a crash, after which the browser may have lost the final
   // counter write while a signature was already out. Skip ahead.
-  await skipAfterCrash(s.address, bytesToHex(session.tree.pkSeed), session.setup ? [bytesToHex(session.setup.tree.pkSeed)] : []);
+  await skipAfterCrash(s.address, bytesToHex(session.tree.pkSeed), session.setup ? [session.setup.pkSeed] : []);
   startHeartbeat();
   return session;
 }
@@ -768,7 +786,7 @@ export async function sync(session: Session): Promise<{ session: Session; status
     if (!session.setup) return { session, status: 'removed' };
     // Our pending restore was overtaken: the recovery key moved on without us.
     const rec = all.find((d) => d.slot === 0);
-    if (session.setup.restore && rec && !same(rec.pkSeed, bytesToHex(session.setup.tree.pkSeed))) return { session, status: 'superseded' };
+    if (session.setup.restore && rec && !same(rec.pkSeed, session.setup.pkSeed)) return { session, status: 'superseded' };
     return { session, status: 'setup' };
   }
 
@@ -794,8 +812,8 @@ export async function sync(session: Session): Promise<{ session: Session; status
 
   if (session.setup && (await setupLanded(session, own))) {
     await update(session, (s) => delete s.setup);
-    session.setup.master.fill(0);
-    session.setup.tree.skSeed.fill(0);
+    session.setup.master?.fill(0);
+    session.setup.tree?.skSeed.fill(0);
     session = { ...session, setup: undefined };
   }
 
@@ -830,10 +848,7 @@ async function setupLanded(session: Session, own: Device) {
     // phrase at a later epoch: only our second step installs one, and it
     // resets every device in the same operation.
     const [, recSeed] = await readKey(session.address, 0, client);
-    for (let e = setup.epoch + 1; e <= setup.epoch + 32; e++) {
-      if (same(recSeed, bytesToHex(publicSeed(setup.master, keyId(e, RECOVERY_HEIGHT))))) return true;
-    }
-    return false;
+    return setup.next.some((seed) => same(recSeed, seed));
   });
   try {
     return (await Promise.all(checks)).every(Boolean);
@@ -852,8 +867,8 @@ export function lock(session: Session) {
   void markClosed();
   session.secret.fill(0);
   session.tree.skSeed.fill(0);
-  session.setup?.master.fill(0);
-  session.setup?.tree.skSeed.fill(0);
+  session.setup?.master?.fill(0);
+  session.setup?.tree?.skSeed.fill(0);
 }
 
 // ---------- account ----------
@@ -875,7 +890,8 @@ type Signer = 'device' | 'recovery' | 'rotation';
 async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartAccount> {
   const recovery = signer === 'recovery';
   if (recovery && !session.setup) throw new Error('Setup is already complete');
-  const t = recovery ? session.setup!.tree : session.tree;
+  if (recovery && !session.setup!.tree) throw new Error('Enter your password to finish setup.');
+  const t = recovery ? session.setup!.tree! : session.tree;
   const slot = recovery ? 0 : session.slot;
   const seed = bytesToHex(t.pkSeed);
   if (!recovery && slot === 0) throw new Error('This device is not active yet');
@@ -1012,7 +1028,8 @@ function friendly(e: unknown): Error {
   if (text.includes('AA21')) return new Error('Not enough APE to cover the network fee.');
   if (text.includes('AA22')) return new Error('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
   if (text.includes('AA25')) return new Error('Another transaction from this device is in flight. Try again shortly.');
-  if (/AA3\d/.test(text)) return new Error('PAYMASTER: the free recovery reset is not available right now.');
+  // Relayer text alone never moves a restore to the self paid reset.
+  if (/AA3\d/.test(text)) return new Error('The free recovery reset was refused just now. Try again later.');
   if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
   if (/rate limited/.test(text)) return new Error('Too many requests. Wait a minute and try again.');
   // Temporary: never a reason to fund an account a thief may still sweep.
@@ -1113,7 +1130,11 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     await new Promise((r) => setTimeout(r, 3000));
   }
   if (paidByPaymaster) {
-    const last = await publicClient.readContract({ address: PAYMASTER, abi: paymasterAbi, functionName: 'lastReset', args: [session.address] });
+    // Both providers must agree before the restore moves to a self paid reset.
+    const [last, other] = await Promise.all(
+      [publicClient, crossCheck].map((c) => c.readContract({ address: PAYMASTER, abi: paymasterAbi, functionName: 'lastReset', args: [session.address] })),
+    );
+    if (last !== other) throw new Error('The two network providers disagree about this account. Try again shortly.');
     if (last !== 0n && Number(last) + PAYMASTER_INTERVAL_S > Date.now() / 1000) {
       throw new Error('PAYMASTER: the free recovery reset was already used this month.');
     }
@@ -1155,7 +1176,13 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     ]);
     // The deposit can pay the fee but not the amount sent.
     const value = calls.reduce((t, c) => t + (c.value ?? 0n), 0n);
-    if (balance < value + (maxFee > deposit ? maxFee - deposit : 0n)) throw new Error('Not enough APE to cover the amount and the network fee.');
+    if (balance < value + (maxFee > deposit ? maxFee - deposit : 0n)) {
+      throw new Error(
+        signer === 'recovery'
+          ? 'Not enough APE for this reset. If a lost device may still be on the account, it can take what you send: send only the fee shown, then finish the restore at once.'
+          : 'Not enough APE to cover the amount and the network fee.',
+      );
+    }
   }
   return { account, op, maxFee };
 }
@@ -1285,9 +1312,23 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
  * first (falling back to the account's own balance if the paymaster refuses). Once no device is left, a second operation rotates the recovery
  * key to an unused epoch and registers this device.
  */
-export async function finishSetup(session: Session): Promise<Session> {
-  const setup = session.setup;
-  if (!setup) return session;
+export async function finishSetup(session: Session, password: string): Promise<Session> {
+  if (!session.setup) return session;
+  // The phrase is decrypted only for these signatures and wiped right after.
+  const s = await load();
+  if (!s?.setup) return session;
+  const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
+  const tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
+  try {
+    return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } });
+  } finally {
+    master.fill(0);
+    tree.skSeed.fill(0);
+  }
+}
+
+async function finishSetupWith(session: Session): Promise<Session> {
+  const setup = session.setup!;
   const k = pub(session.tree);
   if (setup.restore) {
     // A device either provider reports counts: a lying RPC must not be able to
@@ -1327,7 +1368,8 @@ export async function finishSetup(session: Session): Promise<Session> {
 
 /** The first recovery epoch after the current one whose seed was never installed. */
 async function nextRecoveryKey(session: Session) {
-  const { master, epoch } = session.setup!;
+  const { epoch } = session.setup!;
+  const master = session.setup!.master!;
   for (let e = epoch + 1; e <= epoch + 32; e++) {
     const seed = bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT)));
     const deployed = await deployedAgreed(session.address);

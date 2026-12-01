@@ -585,6 +585,7 @@ function Home(props: {
   const active = status === 'active' && !syncError;
 
   const [devUnverified, setDevUnverified] = useState(false);
+  const [setupPw, setSetupPw] = useState('');
   const refresh = useCallback(async () => {
     const [b, d] = await Promise.all([
       W.balance(session.address).catch(() => null),
@@ -687,11 +688,18 @@ function Home(props: {
               : 'Send APE to the address above, then activate. One transaction deploys your account and registers this device. A new account costs roughly 0.2 APE in fees.'}{' '}
             After that this app forgets your recovery phrase.
           </p>
+          <label>
+            Password
+            <input type="password" autoComplete="current-password" value={setupPw} onChange={(e) => setSetupPw(e.target.value)} />
+          </label>
           <button
-            disabled={!!busy || (!bal && !session.setup.restore)}
+            disabled={!!busy || !setupPw || (!bal && !session.setup.restore)}
             onClick={() =>
               run('setup', async () => {
-                props.setSession(await W.finishSetup(session));
+                // The phrase is decrypted only now, for these signatures.
+                const pw = setupPw;
+                setSetupPw('');
+                props.setSession(await W.finishSetup(session, pw));
                 props.onResync();
               })
             }

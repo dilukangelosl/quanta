@@ -365,7 +365,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       if (!baseFeePerGas || op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
       // The top up covers the paid reset's prefund at its own fee cap; keep that
       // cap near the real price so nobody can inflate what the relayer fronts.
-      if (op.paymaster && op.maxFeePerGas > baseFeePerGas * 2n) throw new RpcError('maxFeePerGas too high for a paid reset');
+      if (op.paymaster && op.maxFeePerGas > (baseFeePerGas * 13n) / 10n) throw new RpcError('maxFeePerGas too high for a paid reset');
 
       const hash = getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
       const packed = toPackedUserOperation(op);
@@ -376,9 +376,12 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       const prefund = op.paymaster
         ? (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + op.paymasterVerificationGasLimit! + op.paymasterPostOpGasLimit!) * op.maxFeePerGas
         : 0n;
+      // The budget counts what the paymaster spends, not what QuantaRescue
+      // tops up: provisionally the most this operation can cost at today's
+      // base fee (a zero priority fee pays exactly the base fee), corrected
+      // to the EntryPoint's actualGasCost once it lands.
       if (op.paymaster) {
-        const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
-        if (deposit < prefund) topUp = prefund - deposit;
+        topUp = (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + op.paymasterVerificationGasLimit! + op.paymasterPostOpGasLimit!) * baseFeePerGas;
       }
       // QuantaRescue works out the paymaster's shortfall on chain and returns
       // the rest of the value, so the deposit never has to be pinned and
@@ -418,7 +421,13 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
         // Never more than a quarter of what the relayer holds, so sponsorship
         // can not leave it unable to relay anything else.
-        const float = await publicClient.getBalance({ address: wallet.account.address });
+        // Taken once a day: the cap must not shrink as the day's spending
+        // lowers the float.
+        let float = BigInt((await store.get<string>(`float:${day}`)) ?? '0');
+        if (!float) {
+          float = await publicClient.getBalance({ address: wallet.account.address });
+          await store.put(`float:${day}`, float.toString());
+        }
         const full = float / 4n < PAYMASTER_DAILY_TOPUP ? float / 4n : PAYMASTER_DAILY_TOPUP;
         // Accounts younger than a week may only use the first half of the
         // day's budget, so throwaway accounts can not use up what established
@@ -468,11 +477,6 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           // so pin afresh and send the same operation again, a few times.
           for (let attempt = 0; ; attempt++) {
             const condition = await pinNow();
-            if (op.paymaster) {
-              // What QuantaRescue will add, for the daily budget.
-              const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
-              topUp = deposit < prefund ? prefund - deposit : 0n;
-            }
             const data = encodeFunctionData(request as never);
             let prepared;
             try {
@@ -536,25 +540,16 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // The owner's recovery reset landed: lift a client ban this same
             // account's thief provoked on their network, and no other.
             if (r.status === 'success' && reset && (await store.get<string>(`banby:${client}`)) === key) await store.put(`ban:${client}`, 0);
-            // Paid reset landed: charge what QuantaRescue really added, not the
-            // prediction, by comparing the paymaster's deposit across the block.
-            if (r.status === 'success' && op.paymaster) {
-              const at = (blockNumber: bigint) =>
-                publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address], blockNumber });
-              const deposited = parseEventLogs({ abi: entryPoint07Abi, eventName: 'Deposited', logs: r.logs }).find(
-                (l) => l.address.toLowerCase() === entryPoint07Address.toLowerCase() && l.args.account.toLowerCase() === PAYMASTER.toLowerCase(),
+            // Paid reset landed: book what the paymaster really paid, from this
+            // operation's own EntryPoint event.
+            if (r.status === 'success' && op.paymaster && charged !== undefined) {
+              const ev = parseEventLogs({ abi: entryPoint07Abi, eventName: 'UserOperationEvent', logs: r.logs }).find(
+                (l) => l.address.toLowerCase() === entryPoint07Address.toLowerCase() && l.args.userOpHash === hash,
               );
-              // Another transaction in the same block can move the deposit too:
-              // never count less than nothing or more than one prefund.
-              let added = deposited ? deposited.args.totalDeposit - (await at(r.blockNumber - 1n)) : 0n;
-              // Never book less than predicted: an earlier transaction in the
-              // block can hide what was really added.
-              if (added < (charged ?? 0n)) added = charged ?? 0n;
-              if (added > prefund) added = prefund;
-              if (added !== (charged ?? 0n)) {
-                const total = BigInt((await store.get<string>(`topup:${day}`)) ?? '0') + added - (charged ?? 0n);
+              const paid = ev ? (ev.args.actualGasCost < prefund ? ev.args.actualGasCost : prefund) : charged;
+              if (paid !== charged) {
+                const total = BigInt((await store.get<string>(`topup:${day}`)) ?? '0') + paid - charged;
                 await store.put(`topup:${day}`, (total > 0n ? total : 0n).toString());
-                if (added > 0n) await store.put(`topupacct:${day}:${key}`, 1);
               }
             }
             // A relayed transaction that reverted cost us gas: refuse that signing

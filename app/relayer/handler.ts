@@ -473,6 +473,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       let txHash: Hex | undefined;
       let charged: bigint | undefined;
       let sent = false;
+      let txNonce: number | undefined;
       try {
         await serial(async () => {
           // Someone can break the condition by landing a change (a 1 wei
@@ -492,6 +493,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             if (prepared.gas < gasFloor) prepared.gas = gasFloor;
             const spent = await budget();
             const raw = await wallet.signTransaction(prepared as never);
+            txNonce = (prepared as { nonce?: number }).nonce;
             txHash = keccak256(raw);
             try {
               await sender.request({ method: 'eth_sendRawTransactionConditional', params: [raw, condition] } as never);
@@ -512,8 +514,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               ) {
                 throw new RpcError('account state changed, try again', -32500);
               }
-              // Might have been accepted: charge the budget as if it was.
-              if (spent !== undefined) charged = await chargeTopUp();
+              // Might have been accepted: charge the budget as if it was. A
+              // storage error here must not turn an unclear send into a refusal.
+              if (spent !== undefined) charged = await chargeTopUp().catch(() => undefined);
               throw new RpcError('submitted, outcome not yet known', -32001);
             }
             sent = true;
@@ -565,11 +568,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // key and that client for a week (recovery resets excepted).
             if (r.status !== 'success') {
               // A reverted QuantaRescue call returned its value: give the budget back.
-              if (charged !== undefined) {
-                const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
-                await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
-                await store.put(`topupacct:${day}:${key}`, 0);
-              }
+              await refund();
               if (reset) {
                 // Never ban anyone for a reset: a thief racing the owner can make
                 // it revert, and the owner's restore must still go through.
@@ -583,8 +582,27 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               }
             }
           })
+          .catch(async () => {
+            // No receipt in time. If our nonce has moved past this transaction
+            // and it is nowhere to be found, it can never land: undo its charge
+            // so the account's reset for the day is not used up by nothing.
+            if (txNonce === undefined) return;
+            const [tx, n] = await Promise.all([
+              publicClient.getTransaction({ hash: txHash! }).catch(() => null),
+              publicClient.getTransactionCount({ address: wallet.account.address }),
+            ]);
+            if (!tx && n > txNonce) await refund();
+          })
           .catch(() => {})
           .finally(() => inFlight.delete(lock));
+      }
+
+      async function refund() {
+        if (charged === undefined) return;
+        const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+        await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
+        await store.put(`topupacct:${day}:${key}`, 0);
+        charged = undefined;
       }
     } catch (e) {
       if (e instanceof RpcError) throw e;

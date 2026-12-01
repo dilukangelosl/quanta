@@ -12,12 +12,13 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 
 | Chain | Contract | Address |
 | --- | --- | --- |
-| ApeChain (33139) | QuantaFactory v4 | [`0x1b7Ab790793192c4DFaB318D46d0FE293F51d772`](https://apescan.io/address/0x1b7Ab790793192c4DFaB318D46d0FE293F51d772#code) |
+| ApeChain (33139) | QuantaFactory v5 | [`0xF573220D418612B14fF2008C26c4f391EfE93B7d`](https://apescan.io/address/0xF573220D418612B14fF2008C26c4f391EfE93B7d#code) |
+| ApeChain (33139) | QuantaRescue | [`0x204E976B96a90a5C04035612eB03fac72815Cb14`](https://apescan.io/address/0x204E976B96a90a5C04035612eB03fac72815Cb14#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
-Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0x1b7Ab790793192c4DFaB318D46d0FE293F51d772). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
+Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0xF573220D418612B14fF2008C26c4f391EfE93B7d). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 
-Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685` and v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`. Their accounts keep working on chain, but the current wallet does not open them.
+Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56` and v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772`. Their accounts keep working on chain, but the current wallet does not open them.
 
 The wallet is live at https://quanta.blocklabsstudio.com (a Cloudflare Worker that also runs the relayer).
 
@@ -27,15 +28,15 @@ Every device gets its own key. Your 24 words are a recovery key, not something a
 
 1. **Create.** Write down the 24 word recovery phrase, then set a password for this device. Quanta builds two key sets on the device: the recovery key from your phrase, and a random key that belongs only to this device.
 2. **Fund and activate.** Send APE to your address, then press Activate. One transaction, signed with the recovery key, deploys the account and registers this device. A new account costs roughly 0.2 APE in fees. After that the app wipes the phrase; the paper copy is the only one.
-3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be, and confirming signs exactly what you reviewed.
-4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code. Type it under Devices on a device you already have, with your password, and approve. That device shows a 6 character code; type it on the new device to finish. The new device never sees your phrase. Only approve a device you are holding: an approved device can spend everything.
-5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That registers the new device, rotates the recovery key and removes every other device in one transaction. No device can touch the recovery key, so a stolen device can not lock you out of this.
+3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be; confirm with your password and the wallet signs exactly what you reviewed.
+4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code. Type it under Devices on a device you already have, with your password, and approve. That device shows a 6 character code; type it on the new device to finish. The new device never sees your phrase. It can sign 24 hours later; until then every other device shows it, so a device approved by mistake or by trickery can be removed before it acts.
+5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That first removes every device (the relayer pays this step, so a thief can not stop it by emptying the account), then rotates the recovery key and registers the new device. No device can touch the recovery key.
 6. **Watch key health.** Each device has 1,024 signatures per key set. Rotate when fewer than 64 are left; the last 4 are kept for the rotation itself.
 
 Where to run it:
 
 * **Desktop:** the Chrome extension in `app/dist-ext` (`npm run build:extension`, then load it unpacked or publish it). Its storage is private to the extension and survives clearing browsing data.
-* **Mobile:** open the site and use *Add to Home Screen*. Installed, the storage is not evicted. Deleting the home screen app, or uninstalling the extension, deletes that device's key: remove it from another device and keep your recovery phrase.
+* **Mobile:** open the site and use *Add to Home Screen*, and keep using the installed app (on iOS its storage is separate from Safari's). The browser will not evict it automatically, but deleting the app, clearing its site data or uninstalling the extension deletes that device's key: remove it from another device and keep your recovery phrase.
 
 The extension is the most trusted way to run Quanta: its code is fixed at install time. The website and the installed mobile app load their code from the server each time, so they trust whoever runs the server not to ship malicious code.
 
@@ -76,7 +77,7 @@ validateUserOp   = recompute that slot's root, check i >= nextLeaf, set nextLeaf
 * **One time keys are enforced on chain.** Within a slot the account rejects any leaf at or below the last accepted one. Skipping leaves is allowed, reusing them is not.
 * **Losing storage is losing a device, never reusing a key.** A device's secret and its counter live in the same storage. If that storage disappears the device simply can not sign; remove its slot.
 * **The phrase is a recovery key, not a hot key.** It is only held, encrypted, until setup lands. Restoring rotates the recovery key, so each recovery tree signs at most twice.
-* **Signer aware key management.** Operations execute through `executeUserOp`, so the account knows which slot signed. Devices can add devices, remove devices and rotate their own key. Only the recovery key can rotate itself or remove every device, and a new device can only go into an empty slot.
+* **Signer aware key management.** Operations execute through `executeUserOp`, so the account knows which slot signed, and refuses to execute for a key that is no longer the one that validated the op. Devices can add devices, remove devices and rotate their own key. Only the recovery key can rotate itself or remove every device, a new device can only go into an empty slot, and a device added by another device waits 24 hours before it can sign. Each slot signs in its own nonce lane.
 * **No key set comes back.** Seeds are derived from secret, chain id, factory, height and epoch. The account remembers every public seed it has used in any slot, and the factory has no salt, so one key set has exactly one account and one counter per chain.
 * **Tweaked hashing.** Every keccak call includes the public seed and its exact position (leaf, chain, step, tree level), and the message digest binds the root, which blocks multi target attacks.
 * **Small surface.** No proxy, no upgrade path, no modules, no ERC 1271. The code you audit is the code that runs.
@@ -90,6 +91,7 @@ Validation costs roughly 205k gas, plus about 2.7k calldata bytes for the signat
 | `src/XMSS.sol` | Winternitz plus Merkle verifier |
 | `src/QuantaAccount.sol` | The ERC 4337 account, one key slot per device |
 | `src/QuantaFactory.sol` | CREATE2 factory used as the initCode factory |
+| `src/QuantaRescue.sol` | Funds a deposit and runs one operation atomically (recovery resets) |
 | `sdk/` | TypeScript key generation, signing and the stateful `Signer` |
 | `native/` | Rust `quanta-keygen`, parallel key tree derivation for large trees |
 | `app/` | The wallet (web, installable on mobile, and the Chrome extension) |

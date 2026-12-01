@@ -16,8 +16,13 @@ import {
   ContractFunctionRevertedError,
   createPublicClient,
   createWalletClient,
+  concat,
   decodeFunctionData,
+  encodeAbiParameters,
   encodeFunctionData,
+  parseAbiParameters,
+  slice,
+  toFunctionSelector,
   http,
   keccak256,
   toHex,
@@ -34,7 +39,7 @@ import {
   toPackedUserOperation,
   type UserOperation,
 } from 'viem/account-abstraction';
-import { FACTORY, ACCOUNT_CODEHASH, accountAbi, accountAddress, factoryAbi } from '../src/contracts.ts';
+import { FACTORY, ACCOUNT_CODEHASH, RESCUE, accountAbi, accountAddress, factoryAbi, rescueAbi } from '../src/contracts.ts';
 
 // Gas the relayer is willing to front per operation. Deploying an account costs
 // about 1.75M gas and XMSS validation 200k to 280k depending on the digest. The
@@ -47,6 +52,11 @@ const MAX_CALL_GAS = 3_000_000n;
 const UNDEPLOYED_CALL_GAS = 400_000n;
 // Canonical Quanta signature: 32 * (6 + 67 + height), height at most 20.
 const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
+// Funded recovery resets: at most one per account per day, at most 0.5 APE each.
+const SPONSOR_EVERY_MS = 24 * 60 * 60_000;
+const MAX_SPONSOR = 500_000_000_000_000_000n;
+const EXECUTE = toFunctionSelector('executeUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32)');
+const CALLS = parseAbiParameters('(address target, uint256 value, bytes data)[]');
 // Per client, inside the one Durable Object. The Worker applies a Cloudflare
 // rate limit in front as well.
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -69,10 +79,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const publicClient = createPublicClient({ chain: apeChain, transport });
   const wallet = createWalletClient({ chain: apeChain, transport, account: privateKeyToAccount(key as Hex) });
   const receipts = new Map<Hex, Hex>();
-  // One pending operation per account and nonce lane (one lane per key slot),
-  // so different devices of one account never block each other.
+  // One operation per account at a time, held until its transaction is mined,
+  // so no operation can change state that another was simulated against.
   const inFlight = new Set<string>();
-  const lane = (op: UserOperation<'0.7'>) => `${op.sender.toLowerCase()}:${op.nonce >> 64n}`;
+  // Recovery resets the relayer funded, by account, to cap what it spends.
+  const sponsoredAt = new Map<string, number>();
   let window = 0;
   const hits = new Map<string, number>();
   // Broadcasting goes through one queue, so the relayer key never races itself
@@ -189,7 +200,19 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         functionName: 'executeUserOp',
         args: [toPackedUserOperation(op), zeroHash],
       });
-      const g = await publicClient.estimateGas({ account: entryPoint07Address, to: op.sender, data });
+      // executeUserOp only runs for a key that already validated this op, which
+      // an estimate skips. Raise the signing slot's nextLeaf for the estimate
+      // only (keys is mapping slot 0; nextLeaf is the low 32 bits of word 2).
+      const slot = BigInt(slice(op.signature, 0, 32));
+      const word = toHex(BigInt(keccak256(encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [slot, 0n]))) + 2n, { size: 32 });
+      const current = BigInt((await publicClient.getStorageAt({ address: op.sender, slot: word })) ?? '0x0');
+      const value = toHex((current & ~0xffffffffn) | 0xffffffffn, { size: 32 });
+      const g = await publicClient.estimateGas({
+        account: entryPoint07Address,
+        to: op.sender,
+        data,
+        stateOverride: [{ address: op.sender, stateDiff: [{ slot: word, value }] }],
+      });
       callGasLimit = (g * 13n) / 10n + 10_000n;
     }
     return {
@@ -199,13 +222,23 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     };
   }
 
+  /** The one operation the relayer pays for: a recovery key removing every device. */
+  function isRecoveryReset(op: UserOperation<'0.7'>) {
+    const call = encodeFunctionData({ abi: accountAbi, functionName: 'resetDevices' });
+    const expected = concat([EXECUTE, encodeAbiParameters(CALLS, [[{ target: op.sender, value: 0n, data: call }]])]);
+    return BigInt(slice(op.signature, 0, 32)) === 0n && op.callData.toLowerCase() === expected.toLowerCase() && !op.factory;
+  }
+
   async function send(op: UserOperation<'0.7'>) {
     // Free checks first, so junk never costs an RPC call.
     if (op.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY || op.callGasLimit > MAX_CALL_GAS) {
       throw new RpcError('gas limits too high');
     }
     if (op.preVerificationGas < preVerificationGas(op)) throw new RpcError('preVerificationGas too low');
-    const key = lane(op);
+    if (op.signature.length < 2 + 64 || op.nonce >> 64n !== BigInt(slice(op.signature, 0, 32))) {
+      throw new RpcError('nonce key must equal the signing slot');
+    }
+    const key = op.sender.toLowerCase();
     if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', -32000);
     inFlight.add(key);
     let sent = false;
@@ -220,23 +253,36 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         entryPointVersion: '0.7',
         userOperation: op,
       });
-      const request = {
-        address: entryPoint07Address,
-        abi: entryPoint07Abi,
-        functionName: 'handleOps',
-        args: [[toPackedUserOperation(op)], wallet.account.address],
-      } as const;
+      const ops = [toPackedUserOperation(op)];
+      // The relayer pays the base fee at most twice over, whatever the op allows.
+      const maxFeePerGas = baseFeePerGas && op.maxFeePerGas > baseFeePerGas * 2n ? baseFeePerGas * 2n : op.maxFeePerGas;
+
+      // A recovery reset is funded atomically through QuantaRescue, so a thief
+      // holding a device can not drain the account to stop it paying its fee.
+      let request;
+      if (isRecoveryReset(op)) {
+        const last = sponsoredAt.get(key) ?? 0;
+        if (Date.now() - last < SPONSOR_EVERY_MS) throw new RpcError('one funded recovery per account per day', -32000);
+        if (!baseFeePerGas || op.maxFeePerGas > baseFeePerGas * 2n) throw new RpcError('maxFeePerGas too high for a funded recovery');
+        const value = (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
+        if (value > MAX_SPONSOR) throw new RpcError('funded recovery too expensive');
+        request = { address: RESCUE, abi: rescueAbi, functionName: 'depositAndHandle', args: [ops, wallet.account.address], value } as const;
+      } else {
+        request = { address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [ops, wallet.account.address] } as const;
+      }
       // Simulate before queueing; a revert here costs the relayer nothing.
       try {
-        await publicClient.simulateContract({ ...request, account: wallet.account });
+        await publicClient.simulateContract({ ...request, account: wallet.account } as never);
       } catch (e) {
         throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
       }
       // writeContract estimates gas again inside the queue, which catches state
       // that changed since the simulation before anything is broadcast.
-      const tx = await serial(() => wallet.writeContract({ ...request, maxFeePerGas: op.maxFeePerGas, maxPriorityFeePerGas: 0n }));
+      const tx = await serial(() => wallet.writeContract({ ...request, maxFeePerGas, maxPriorityFeePerGas: 0n } as never));
       sent = true;
+      if ('value' in request) sponsoredAt.set(key, Date.now());
       receipts.set(hash, tx);
+      if (receipts.size > 1000) receipts.delete(receipts.keys().next().value!);
       publicClient
         .waitForTransactionReceipt({ hash: tx })
         .catch(() => {})

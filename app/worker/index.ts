@@ -23,10 +23,16 @@ const API_HEADERS = {
 const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: API_HEADERS });
 
 /** Rate limit key: the full IPv4 address, or the /64 an IPv6 client controls. */
-function client(req: Request) {
+export function client(req: Request) {
   const ip = req.headers.get('cf-connecting-ip');
   if (!ip) return null;
-  return ip.includes(':') ? ip.split(':').slice(0, 4).join(':') + '::/64' : ip;
+  if (!ip.includes(':')) return ip;
+  // Expand "::" to the zero groups it stands for before taking the first four.
+  const [head, tail = ''] = ip.toLowerCase().split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const groups = ip.includes('::') ? [...h, ...Array(8 - h.length - t.length).fill('0'), ...t] : h;
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
 }
 
 /** Read at most MAX_BODY bytes; null if the body is larger. */
@@ -61,7 +67,6 @@ export class Relay extends DurableObject<Env> {
       delete: (k) => this.ctx.storage.delete(k),
       list: (prefix) => this.ctx.storage.list({ prefix }),
     },
-    33139,
     async (at) => {
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(at);
     },
@@ -89,7 +94,7 @@ export class Relay extends DurableObject<Env> {
       return reply(200, await this.#relay(body as never, req.headers.get('x-quanta-client') ?? 'unknown'));
     }
     if (url.pathname === '/api/pair' || url.pathname.startsWith('/api/pair/')) {
-      const r = await this.pairing.pair(req.method, url.pathname, body);
+      const r = await this.pairing.pair(req.method, url.pathname, body, req.headers.get('x-quanta-client') ?? 'unknown');
       return reply(r.status, r.body);
     }
     return reply(404, { error: 'not found' });

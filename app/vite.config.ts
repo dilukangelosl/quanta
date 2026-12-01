@@ -23,7 +23,6 @@ function relayer(env: Record<string, string>): Plugin {
           delete: async (k) => mem.delete(k),
           list: async (prefix) => new Map([...mem].filter(([k]) => k.startsWith(prefix))) as never,
         },
-        33139,
       );
       const readBody = async (req: import('node:http').IncomingMessage) => {
         let body = '';

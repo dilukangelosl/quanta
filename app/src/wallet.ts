@@ -41,7 +41,7 @@ import {
 import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { encodeSignature, loadKeyTree, publicSeed, signWithLeaf, LEN, type KeyId, type KeyTree } from '@quanta/sdk';
-import { FACTORY, accountAbi, accountAddress, factoryAbi } from './contracts.ts';
+import { FACTORY, PAYMASTER, accountAbi, accountAddress, factoryAbi } from './contracts.ts';
 import { confirmCode, keyMac, linkCode, mailboxId, newNonce, newSecret, normalizeCode, parseLinkCode, type DeviceKey } from './pairing.ts';
 
 export const HEIGHT = 10; // 1024 signatures per device key tree
@@ -137,7 +137,8 @@ export interface Activity {
   to?: Address;
   value?: string;
   time: number;
-  status: 'pending' | 'success' | 'failed';
+  /** unknown: its nonce was used but no event was found; check the explorer. */
+  status: 'pending' | 'success' | 'failed' | 'unknown';
   txHash?: Hex;
 }
 
@@ -181,8 +182,8 @@ export const isValidMnemonic = (m: string) => validateMnemonic(normalize(m), wor
 
 // ---------- storage ----------
 //
-// One IndexedDB database for everything, the same in a web page, an installed
-// web app and the extension. Transactions are serialised by the browser
+// One IndexedDB database for everything, with the same code in a web page, an
+// installed web app and the extension (each origin has its own database). Transactions are serialised by the browser
 // process across tabs, and strict durability commits to disk before resolving.
 
 let db: Promise<IDBDatabase> | undefined;
@@ -470,12 +471,20 @@ export interface LinkOffer {
   nonce: Hex;
 }
 
-/** New device side: offers posted for our mailbox so far (untrusted, at most four). */
-export async function pollLink(id: string): Promise<LinkOffer[]> {
+/**
+ * New device side: offers posted for our mailbox so far (untrusted, at most
+ * four). Throws if the mailbox no longer holds our own key: then someone has
+ * swapped it, and whoever approves the code would be approving them.
+ */
+export async function pollLink(id: string, device: NewDevice, secret: string): Promise<LinkOffer[]> {
   const res = await fetch(`${API}/api/pair/${id}`);
   if (!res.ok) return [];
-  const offers = ((await res.json().catch(() => ({}))) as { offers?: unknown }).offers;
-  return Array.isArray(offers) ? (offers.slice(0, MAX_OFFERS) as LinkOffer[]) : [];
+  const body = (await res.json().catch(() => ({}))) as { key?: DeviceKey; mac?: Hex; offers?: unknown };
+  const key = pub(device.tree);
+  if (!body.key || !same(body.key.root, key.root) || !same(body.key.pkSeed, key.pkSeed) || !body.mac || !same(body.mac, keyMac(secret, apeChain.id, key))) {
+    throw new Error('The link server no longer holds this device\'s key. Do not approve this code; if you already did, remove that device on your other device now.');
+  }
+  return Array.isArray(body.offers) ? (body.offers.slice(0, MAX_OFFERS) as LinkOffer[]) : [];
 }
 
 /**
@@ -501,7 +510,9 @@ export async function finishLink(
       return false;
     }
   });
-  if (matching.length === 0) throw new Error('That code does not match. Check it on your other device, or wait a moment and try again.');
+  if (matching.length === 0) {
+    throw new Error('That code does not match. Check it on your other device. If it keeps failing, remove the device you just approved there and start again.');
+  }
   if (matching.length > 1) throw new Error('More than one approval matched. Someone may have seen your code: start again with a new one.');
   const offer = matching[0];
   if (offer.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(offer.recovery.root, offer.recovery.pkSeed, RECOVERY_HEIGHT), offer.address)) {
@@ -572,20 +583,40 @@ export async function unlock(password: string): Promise<Session> {
     const { leaf, restore, epoch } = s.setup;
     session.setup = { master, tree: loadKeyTree(master, keyId(epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4), epoch, leaf, restore };
   }
-  // If the last session did not end cleanly, the browser may have lost the
-  // final counter write after a signature had already gone out. Skip ahead.
+  // Every unlocked tab keeps a heartbeat. One that stopped without closing
+  // cleanly means a crash, after which the browser may have lost the final
+  // counter write while a signature was already out. Skip ahead.
   const seeds = [bytesToHex(session.tree.pkSeed), ...(session.setup ? [bytesToHex(session.setup.tree.pkSeed)] : [])];
   await withSigner(async () => {
-    if (await kvGet<boolean>('open')) {
-      for (const seed of seeds) await raiseFloor(s.address, seed, (await getFloor(s.address, seed)) + UNCLEAN_MARGIN);
+    const keys = (await tx('kv', 'readonly', (st) => st.getAllKeys())) as string[];
+    let crashed = false;
+    for (const k of keys.filter((k) => String(k).startsWith('tab:'))) {
+      if (Date.now() - ((await kvGet<number>(k)) ?? 0) > HEARTBEAT_MS * 3) {
+        crashed = true;
+        await tx('kv', 'readwrite', (st) => st.delete(k));
+      }
     }
-    await kvSet('open', true);
+    if (crashed) for (const seed of seeds) await raiseFloor(s.address, seed, (await getFloor(s.address, seed)) + UNCLEAN_MARGIN);
   });
+  startHeartbeat();
   return session;
 }
 
-/** Mark a clean shutdown (lock or page close), so the next unlock skips no leaves. */
-export const markClosed = () => kvSet('open', false).catch(() => {});
+const TAB = `tab:${crypto.randomUUID()}`;
+const HEARTBEAT_MS = 20_000;
+let beat: ReturnType<typeof setInterval> | undefined;
+function startHeartbeat() {
+  const pulse = () => kvSet(TAB, Date.now()).catch(() => {});
+  void pulse();
+  beat ??= setInterval(pulse, HEARTBEAT_MS);
+}
+
+/** Mark this tab closed cleanly (lock or page close). */
+export function markClosed() {
+  if (beat) clearInterval(beat);
+  beat = undefined;
+  return tx('kv', 'readwrite', (st) => st.delete(TAB)).catch(() => {});
+}
 
 const tampered = () => new Error('Wallet data on this device was modified. Restore from your recovery phrase.');
 
@@ -634,8 +665,18 @@ export async function sync(session: Session): Promise<{ session: Session; status
 
   const { address } = session;
   const seed = bytesToHex(session.tree.pkSeed);
-  // A counter beyond the tree size can only come from a lying RPC; ignore it.
-  if (own.nextLeaf <= 1 << HEIGHT) await withSigner(() => raiseFloor(address, seed, own.nextLeaf));
+  // Only this device signs for its slot, so the chain counter can only be far
+  // ahead of ours after a crash or a lying RPC. Raise it only if a second
+  // provider agrees; a counter beyond the tree is ignored outright.
+  const local = await getFloor(address, seed);
+  if (own.nextLeaf > local && own.nextLeaf <= 1 << HEIGHT) {
+    let next = own.nextLeaf;
+    if (next > local + 64) {
+      const [, , other] = await readKey(address, own.slot, crossCheck).catch(() => [0, 0, 0] as const);
+      next = Math.min(next, Number(other));
+    }
+    if (next > local) await withSigner(() => raiseFloor(address, seed, next));
+  }
   return { session, status: own.activeAfter * 1000 > Date.now() ? 'pending' : 'active' };
 }
 
@@ -650,15 +691,14 @@ async function setupLanded(session: Session, own: Device) {
     const [root, pkSeed] = await readKey(session.address, own.slot, client);
     if (!same(root, own.root) || !same(pkSeed, own.pkSeed)) return false;
     if (!setup.restore) return true;
+    // Our restore landed if slot 0 now holds a recovery key that came from our
+    // phrase at a later epoch: only our second step installs one, and it
+    // resets every device in the same operation.
     const [, recSeed] = await readKey(session.address, 0, client);
-    if (same(recSeed, bytesToHex(setup.tree.pkSeed))) return false;
-    // After a restore no device but ours may remain.
-    for (let slot = 1; slot < MAX_SLOTS; slot++) {
-      if (slot === own.slot) continue;
-      const [r] = await readKey(session.address, slot, client);
-      if (BigInt(r) !== 0n) return false;
+    for (let e = setup.epoch + 1; e <= setup.epoch + 32; e++) {
+      if (same(recSeed, bytesToHex(publicSeed(setup.master, keyId(e, RECOVERY_HEIGHT))))) return true;
     }
-    return true;
+    return false;
   });
   try {
     return (await Promise.all(checks)).every(Boolean);
@@ -685,7 +725,7 @@ export function lock(session: Session) {
 
 function checkGas(op: Pick<UserOperation<'0.7'>, 'preVerificationGas' | 'verificationGasLimit' | 'callGasLimit' | 'factory' | 'paymaster' | 'maxFeePerGas'>) {
   if (
-    op.paymaster ||
+    (op.paymaster && !same(op.paymaster, PAYMASTER)) ||
     op.preVerificationGas > MAX_PVG ||
     op.verificationGasLimit > (op.factory ? MAX_VGL_WITH_DEPLOY : MAX_VGL_DEPLOYED) ||
     op.callGasLimit > MAX_CGL ||
@@ -794,14 +834,18 @@ const selfCall = (fn: KeyFn, args: readonly unknown[]): Call => ({
 });
 
 export const activity = async (): Promise<Activity[]> => (await kvGet<Activity[]>('activity')) ?? [];
-async function record(a: Activity) {
-  const list = await activity();
-  const i = list.findIndex((x) => x.userOpHash === a.userOpHash);
-  if (i >= 0) list[i] = a;
-  else list.unshift(a);
-  await kvSet('activity', list.slice(0, 100));
+// Activity is read, changed and written under the signer lock, so two tabs
+// never lose each other's pending records.
+function record(a: Activity) {
+  return withSigner(async () => {
+    const list = await activity();
+    const i = list.findIndex((x) => x.userOpHash === a.userOpHash);
+    if (i >= 0) list[i] = a;
+    else list.unshift(a);
+    await kvSet('activity', list.slice(0, 100));
+  });
 }
-const forget = async (hash: Hex) => kvSet('activity', (await activity()).filter((x) => x.userOpHash !== hash));
+const forget = (hash: Hex) => withSigner(async () => kvSet('activity', (await activity()).filter((x) => x.userOpHash !== hash)));
 
 function friendly(e: unknown): Error {
   const text = String((e as { details?: string }).details || (e as Error).message || e);
@@ -833,7 +877,7 @@ async function findOp(hash: Hex, fromBlock: bigint) {
 
 /** Settle pending activity from the chain. A used nonce means landed or replaced. */
 export async function reconcile(session: Session) {
-  const pending = (await activity()).filter((a) => a.status === 'pending');
+  const pending = (await activity()).filter((a) => a.status === 'pending' || a.status === 'unknown');
   if (pending.length === 0) return;
   const latest = await publicClient.getBlockNumber();
   for (const a of pending) {
@@ -842,8 +886,19 @@ export async function reconcile(session: Session) {
       if (n >= (await accountNonce(session.address, Number(n >> 64n)))) continue;
     }
     const r = await findOp(a.userOpHash, latest - LOOKBACK);
-    if (r) await record({ ...a, ...r, status: r.success ? 'success' : 'failed' });
-    else if (a.nonce !== undefined) await record({ ...a, status: 'failed' });
+    if (r) {
+      await record({ ...a, ...r, status: r.success ? 'success' : 'failed' });
+    } else if (a.status === 'pending' && a.nonce !== undefined) {
+      // The nonce moved on but no event was found. That should mean another
+      // operation took the nonce, but a lying or lagging RPC can hide a landed
+      // one. Never call it failed: once a second provider confirms the nonce
+      // moved, show it as unconfirmed so nobody resends on a guess.
+      const n = BigInt(a.nonce);
+      const moved = await crossCheck
+        .readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [session.address, n >> 64n] })
+        .catch(() => 0n);
+      if (moved > n) await record({ ...a, status: 'unknown' });
+    }
   }
 }
 
@@ -854,7 +909,7 @@ export interface Prepared {
   maxFee: bigint;
 }
 
-async function prepare(session: Session, calls: Call[], signer: Signer, callGas?: bigint): Promise<Prepared> {
+async function prepare(session: Session, calls: Call[], signer: Signer, callGas?: bigint, paidByPaymaster = false): Promise<Prepared> {
   await reconcile(session).catch(() => {});
   if ((await activity()).some((a) => a.status === 'pending' && Date.now() - a.time < PENDING_HOLD_MS)) {
     throw new Error('Your last transaction is still confirming. Check Activity, then try again.');
@@ -865,6 +920,14 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     throw friendly(e);
   })) as UserOperation<'0.7'>;
   if (callGas) op.callGasLimit = callGas;
+  if (paidByPaymaster) {
+    // QuantaPaymaster pays this recovery reset, so a drained account can still run it.
+    op.paymaster = PAYMASTER;
+    op.paymasterVerificationGasLimit = 60_000n;
+    op.paymasterPostOpGasLimit = 60_000n;
+    op.paymasterData = '0x';
+    op.preVerificationGas += 2_000n; // paymasterAndData adds calldata
+  }
   // If the chain nonce skips past an operation of ours still pending in this
   // lane, a second provider has to confirm it before we sign a new one.
   const lane = op.nonce >> 64n;
@@ -885,6 +948,9 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
     entryPointVersion: '0.7',
     userOperation: op,
   });
+  // Never resubmit an operation already on record: a refusal of the copy
+  // would delete the original's pending record and invite a double payment.
+  if ((await activity()).some((x) => x.userOpHash === userOpHash)) throw new Error('This transaction was already submitted. Check Activity.');
   const signature = await account.signUserOperation(op);
   const from = (await publicClient.getBlockNumber()) - 5n;
   const a: Activity = { ...entry, userOpHash, nonce: op.nonce.toString(), time: Date.now(), status: 'pending' };
@@ -928,7 +994,7 @@ export async function finishSetup(session: Session): Promise<Session> {
   const k = pub(session.tree);
   if (setup.restore) {
     if ((await devices(session.address)).some((d) => d.slot !== 0)) {
-      await submit(await prepare(session, [selfCall('resetDevices', [])], 'recovery', RESET_CALL_GAS), { kind: 'setup' });
+      await submit(await prepare(session, [selfCall('resetDevices', [])], 'recovery', RESET_CALL_GAS, true), { kind: 'setup' });
     }
     const next = await nextRecoveryKey(session);
     const slot = (await freeSlot(session.address)) ?? 1;

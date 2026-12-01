@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNo
 import { formatEther, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
-import { LINK_CHARS, formatCode } from './pairing.ts';
+import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
 
 const EXPLORER = 'https://apescan.io';
 const IDLE_LOCK_MS = 15 * 60_000;
@@ -84,6 +84,12 @@ export default function App() {
         )}
       </main>
       <footer className="foot">
+        {/iP(hone|ad|od)/.test(navigator.userAgent) && !window.matchMedia('(display-mode: standalone)').matches && (
+          <p className="warn small">
+            On iPhone and iPad, Safari can delete a website's storage after a week without visits. Add Quanta to your
+            Home Screen and use it from there.
+          </p>
+        )}
         {persistent === false && (
           <p className="warn small">
             This browser may clear this wallet's storage. Install it (Add to Home Screen) or use the extension, and keep
@@ -326,10 +332,10 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
 
 /** New device side of linking. */
 function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: () => void }) {
-  const [step, setStep] = useState<'password' | 'busy' | 'code' | 'confirm'>('password');
+  const [step, setStep] = useState<'password' | 'busy' | 'code' | 'confirm' | 'expired'>('password');
   const [pw, setPw] = useState('');
   const [device, setDevice] = useState<W.NewDevice | null>(null);
-  const [link, setLink] = useState<{ code: string; id: string; secret: string } | null>(null);
+  const [link, setLink] = useState<{ code: string; id: string; secret: string; at: number } | null>(null);
   const [expected, setExpected] = useState<string | null>(null);
   useEffect(() => void W.walletId().then(setExpected), []);
   const [typed, setTyped] = useState('');
@@ -340,7 +346,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     setStep('busy');
     try {
       const d = await W.newDevice();
-      setLink(await W.requestLink(d));
+      setLink({ ...(await W.requestLink(d)), at: Date.now() });
       setDevice(d);
       setStep('code');
     } catch (e) {
@@ -349,20 +355,39 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     }
   }
 
+  async function newCode() {
+    setError('');
+    setStep('busy');
+    try {
+      setLink({ ...(await W.requestLink(device!)), at: Date.now() });
+      setStep('code');
+    } catch (e) {
+      setError((e as Error).message);
+      setStep('expired');
+    }
+  }
+
   useEffect(() => {
-    if (step !== 'code' || !link) return;
+    if ((step !== 'code' && step !== 'confirm') || !link || !device) return;
     const t = setInterval(async () => {
-      const offers = await W.pollLink(link.id).catch(() => []);
-      if (offers.length) setStep('confirm');
+      // Stop showing the code well before the mailbox forgets it.
+      if (Date.now() - link.at > CODE_LIFETIME_MS) return setStep('expired');
+      try {
+        const offers = await W.pollLink(link.id, device, link.secret);
+        if (offers.length && step === 'code') setStep('confirm');
+      } catch (e) {
+        setError((e as Error).message);
+        setStep('expired');
+      }
     }, 3000);
     return () => clearInterval(t);
-  }, [step, link]);
+  }, [step, link, device]);
 
   async function confirm(e: FormEvent) {
     e.preventDefault();
     setError('');
     try {
-      const offers = await W.pollLink(link!.id);
+      const offers = await W.pollLink(link!.id, device!, link!.secret);
       onDone(await W.finishLink(device!, link!.secret, offers, typed, pw, expected));
     } catch (err) {
       setError((err as Error).message);
@@ -383,6 +408,12 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
           <button className="link" onClick={onBack}>
             Back
           </button>
+        </>
+      )}
+      {step === 'expired' && (
+        <>
+          {error ? <p className="error">{error}</p> : <p className="muted">This code expired. Get a new one and enter it on your other device.</p>}
+          <button onClick={newCode}>Get a new code</button>
         </>
       )}
       {(step === 'code' || step === 'confirm') && link && (
@@ -650,7 +681,9 @@ function Home(props: {
                     {a.status === 'success' ? 'Confirmed' : 'Failed'}
                   </a>
                 ) : (
-                  <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>{a.status === 'failed' ? 'Replaced' : 'Pending'}</span>
+                  <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>
+                    {a.status === 'failed' ? 'Replaced' : a.status === 'unknown' ? 'Unconfirmed, check Apescan' : 'Pending'}
+                  </span>
                 )}
               </li>
             ))}
@@ -857,6 +890,8 @@ function SendCard(props: {
       setReview(null);
     } catch (e) {
       setStatus({ kind: 'error', text: (e as Error).message.slice(0, 240) });
+      // Never offer to resubmit the same operation; review again from scratch.
+      if ((e as Error).message !== 'Wrong password') setReview(null);
     } finally {
       setSending(false);
       props.onBusy(false);

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { BaseError, formatEther, isAddress, parseEther, type Address } from 'viem';
+import { BaseError, formatEther, getAddress, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
 import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
 
-/** How long the new device listens for an approval: just under the mailbox's 15 minutes. */
-const LINK_LISTEN_MS = 14 * 60_000;
+/** How long the new device keeps listening for an approval. */
+const LINK_LISTEN_MS = 30 * 60_000; // an answered link lives 15 minutes past its last offer
 
 /** Our own messages as they are; anything from the network as a fixed string, never its text. */
 const message = (e: unknown) =>
@@ -465,7 +465,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       {step === 'confirm' && offer && (
         <div className="note">
           <strong>This device will join account</strong>
-          <p className="code small-code">{offer.address.slice(2).match(/.{4}/g)!.join(' ')}</p>
+          <p className="code small-code">{getAddress(offer.address)}</p>
           Check this is your wallet's address, the one your other device shows on its Home screen and you receive funds
           at. Compare the whole address, middle included: a look alike can match the start and end. If it is not yours,
           stop: someone else answered your code.
@@ -569,10 +569,15 @@ function Home(props: {
   const [now, setNow] = useState(() => Date.now());
   const active = status === 'active' && !syncError;
 
+  const [devUnverified, setDevUnverified] = useState(false);
   const refresh = useCallback(async () => {
-    const [b, d] = await Promise.all([W.balance(session.address), W.devices(session.address)]).catch(() => [null, null] as const);
+    const [b, d] = await Promise.all([
+      W.balance(session.address).catch(() => null),
+      W.devices(session.address).catch(() => null),
+    ]);
     if (b !== null) setBal(b);
     if (d !== null) setDevs(d);
+    setDevUnverified(d === null);
     await W.reconcile(session).catch(() => {});
     setActs(await W.activity());
     setLeft(await W.remaining(session));
@@ -617,6 +622,12 @@ function Home(props: {
         <div className="note">
           <strong>This device is linked and waiting.</strong> New devices can sign 24 hours after they were approved,
           so a device approved by mistake can be removed first. Until then, use your other device.
+        </div>
+      )}
+      {devUnverified && (
+        <div className="note">
+          <strong>Could not verify this account's devices.</strong> One of the two network providers did not answer, so a
+          newly added device might not be shown. Check again before trusting the device list.
         </div>
       )}
       {devs.some((d) => d.activeAfter * 1000 > now && d.slot !== session.slot) && (

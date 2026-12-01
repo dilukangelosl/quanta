@@ -265,7 +265,7 @@ async function raiseFloor(address: Address, pkSeed: Hex, next: number) {
 }
 
 export async function remaining(session: Session) {
-  return (1 << HEIGHT) - (await getFloor(session.address, bytesToHex(session.tree.pkSeed)));
+  return Math.max(0, (1 << HEIGHT) - (await getFloor(session.address, bytesToHex(session.tree.pkSeed))));
 }
 
 // ---------- vaults ----------
@@ -377,7 +377,9 @@ async function devicesAgreed(address: Address) {
   const seen = await Promise.all(
     [publicClient, crossCheck].map((c) =>
       Promise.all(Array.from({ length: MAX_SLOTS - 1 }, (_, i) => readKey(address, i + 1, c))).then((ks) =>
-        ks.map((k, i) => (BigInt(k[0]) !== 0n ? i + 1 : 0)).filter(Boolean),
+        // A slot counts while it can still sign, as QuantaPaymaster counts it;
+        // a used up slot can not act, and the second step resets it anyway.
+        ks.map((k, i) => (BigInt(k[0]) !== 0n && Number(k[2]) < 1 << Number(k[3]) ? i + 1 : 0)).filter(Boolean),
       ),
     ),
   );
@@ -399,7 +401,8 @@ export async function devices(address: Address): Promise<Device[]> {
       .map(([root, pkSeed, nextLeaf, , activeAfter], slot) => ({ slot, root, pkSeed, nextLeaf, activeAfter }))
       .filter((d) => BigInt(d.root) !== 0n);
   };
-  const [a, b] = await Promise.all([read(publicClient), read(crossCheck).catch(() => [] as Device[])]);
+  // Fail closed: without the second provider a lying primary could hide a device.
+  const [a, b] = await Promise.all([read(publicClient), read(crossCheck)]);
   // Same key on both: keep the later activation, so a lying provider can not
   // make a waiting device look active and hide the warning.
   const merged = a.map((d) => {
@@ -716,7 +719,13 @@ export function startHeartbeat() {
 export function markClosed() {
   if (beat) clearInterval(beat);
   beat = undefined;
-  return tx('kv', 'readwrite', (st) => st.delete(TAB)).catch(() => {});
+  // Commit at once: a write left pending while the page unloads may be dropped,
+  // which would make the next unlock count a crash.
+  return tx('kv', 'readwrite', (st) => {
+    const r = st.delete(TAB);
+    st.transaction.commit?.();
+    return r;
+  }).catch(() => {});
 }
 
 const tampered = () => new Error('Wallet data on this device was modified. Restore from your recovery phrase.');
@@ -756,6 +765,9 @@ export async function sync(session: Session): Promise<{ session: Session; status
     const t = await tree(session.secret, epoch);
     if (!same(bytesToHex(t.tree.root), own.root)) throw tampered();
     await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
+    // Its counter may have lost writes along with the epoch: skip ahead.
+    const seed = bytesToHex(t.tree.pkSeed);
+    await withSigner(async () => raiseFloor(session.address, seed, (await getFloor(session.address, seed)) + UNCLEAN_MARGIN));
     session.tree.skSeed.fill(0);
     session = { ...session, epoch, tree: t.tree };
   } else if (!same(bytesToHex(session.tree.root), own.root)) {
@@ -1014,10 +1026,15 @@ export async function reconcile(session: Session) {
   const pending = (await activity()).filter((a) => a.status === 'pending' || a.status === 'unknown' || a.status === 'refused');
   if (pending.length === 0) return;
   const latest = await publicClient.getBlockNumber();
-  for (const a of pending) {
+  for (const a of pending) await settleRecord(session, a, latest).catch(() => {});
+}
+
+/** One record; a provider failing on it must not stop the others. */
+async function settleRecord(session: Session, a: Activity, latest: bigint) {
+  {
     if (a.nonce !== undefined) {
       const n = BigInt(a.nonce);
-      if (n >= (await accountNonce(session.address, Number(n >> 64n)))) continue;
+      if (n >= (await accountNonce(session.address, Number(n >> 64n)))) return;
     }
     const r = await findOp(a.userOpHash, latest - LOOKBACK);
     if (r) {
@@ -1053,7 +1070,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   const surprise = (await activity()).find((a) => a.surprise);
   if (surprise) {
     await record({ ...surprise, surprise: false });
-    throw new Error('A transaction you were told was not sent went through after all. Check Activity before sending again.');
+    throw new Error('An earlier transaction that was not confirmed went through after all. Check Activity before sending again.');
   }
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
   // Every signature spends a leaf, even one the relayer then refuses, so wait
@@ -1125,7 +1142,7 @@ async function refuseSurprise(nonce: bigint) {
   const hit = list.filter(
     (a) =>
       a.surprise ||
-      ((a.status === 'refused' || (a.status === 'unknown' && !a.shown)) &&
+      ((a.status === 'refused' || a.status === 'pending' || (a.status === 'unknown' && !a.shown)) &&
         a.nonce !== undefined &&
         !landed.has(a.nonce) &&
         BigInt(a.nonce) >> 64n === lane &&
@@ -1133,7 +1150,7 @@ async function refuseSurprise(nonce: bigint) {
   );
   if (hit.length === 0) return;
   for (const a of hit) await record({ ...a, status: a.status === 'refused' ? 'unknown' : a.status, surprise: false, shown: true });
-  throw new Error('A transaction you were told was not sent went through after all. Check Activity before sending again.');
+  throw new Error('An earlier transaction that was not confirmed went through after all. Check Activity before sending again.');
 }
 
 async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>) {
@@ -1173,7 +1190,7 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
       // anyway. Mark it, and reconcile still settles it from the chain.
       if (refused(e)) {
         await record({ ...a, status: 'refused' });
-        throw friendly(e);
+        throw Object.assign(friendly(e), { notSent: true });
       }
       throw new Error('This transaction may have been sent. Check Activity before trying again.');
     });
@@ -1215,7 +1232,8 @@ export async function finishSetup(session: Session): Promise<Session> {
       } catch (e) {
         // The paymaster refused (used this month, out of funds, fees too high):
         // pay for the reset from the account instead.
-        if (!(e as Error).message.startsWith('PAYMASTER')) throw e;
+        // Any answer that proves the paid reset was not sent allows the self paid one.
+        if (!(e as Error).message.startsWith('PAYMASTER') && !(e as { notSent?: boolean }).notSent) throw e;
         await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
       }
     }

@@ -149,6 +149,8 @@ export interface Activity {
   /** unknown: its nonce was used but no event was found. refused: the relayer said it would not send it. */
   status: 'pending' | 'success' | 'failed' | 'unknown' | 'refused';
   txHash?: Hex;
+  /** Landed after the wallet had said it was not sent; blocks sending until shown once. */
+  surprise?: boolean;
 }
 
 export interface Session {
@@ -457,7 +459,10 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     }
     chainNext = next;
     const lo = next + RESTORE_MARGIN;
-    const hi = Math.min(lo + RESTORE_WINDOW, (1 << RECOVERY_HEIGHT) - RECOVERY_RESERVE);
+    // The reserve keeps leaves for a restore that has removed every device; a
+    // restore that starts with none left may use it.
+    const noDevices = next > 0 && (await devicesAgreed(address)).length === 0;
+    const hi = Math.min(lo + RESTORE_WINDOW, (1 << RECOVERY_HEIGHT) - (noDevices ? 2 : RECOVERY_RESERVE));
     if (hi - lo < 64) throw new Error('The recovery key is nearly used up. Restore is not safe; contact support.');
     leaf = lo + randomBelow(hi - lo);
   }
@@ -475,6 +480,8 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
     setup: { vault: await seal(master, password, bindingOf(id, 'setup')), epoch: recEpoch, leaves: b64(rec.leaves), leaf, restore, chainNext },
   };
   // Everything that can fail is done; only now replace what is stored.
+  // A restore after a crash: the recovery counter here may have lost its last write.
+  await skipAfterCrash(address, null, [bytesToHex(rec.tree.pkSeed)]);
   await replaceWallet(expected, async () => {
     await raiseFloor(address, bytesToHex(rec.tree.pkSeed), leaf);
     await save(stored);
@@ -503,7 +510,8 @@ export async function requestLink(device: NewDevice) {
   const mac = keyMac(secret, apeChain.id, key);
   const res = await fetch(`${API}/api/pair`, { method: 'POST', headers: json, body: JSON.stringify({ id, key, mac }) });
   const body = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
-  if (!res.ok || body.id !== id) throw new Error(body.error || 'Link server returned an unexpected answer');
+  if (res.status === 429 || res.status === 503) throw new Error('The link server is busy. Wait a few minutes and try again.');
+  if (!res.ok || body.id !== id) throw new Error('The link server returned an unexpected answer. Try again.');
   // The secret is shown to the user and never sent anywhere.
   return { code: linkCode(secret), id, secret };
 }
@@ -650,12 +658,21 @@ export async function unlock(password: string): Promise<Session> {
   // Every unlocked tab keeps a heartbeat. One that stopped without closing
   // cleanly means a crash, after which the browser may have lost the final
   // counter write while a signature was already out. Skip ahead.
-  const seeds = [bytesToHex(session.tree.pkSeed), ...(session.setup ? [bytesToHex(session.setup.tree.pkSeed)] : [])];
+  await skipAfterCrash(s.address, bytesToHex(session.tree.pkSeed), session.setup ? [bytesToHex(session.setup.tree.pkSeed)] : []);
+  startHeartbeat();
+  return session;
+}
+
+/**
+ * Every live tab holds a Web Lock named after its key; the browser drops it
+ * the moment the tab dies, so a key without its lock is a crash, after which
+ * the browser may have lost the final counter write while a signature was
+ * already out. Skip ahead, never into a device's rotation reserve.
+ */
+async function skipAfterCrash(address: Address, deviceSeed: Hex | null, others: Hex[]) {
   await withSigner(async () => {
     const keys = (await tx('kv', 'readonly', (st) => st.getAllKeys())) as string[];
     let crashed = false;
-    // Every live tab holds a Web Lock named after its key; the browser drops
-    // it the moment the tab dies, so a key without its lock is a crash.
     const held = new Set(((await navigator.locks.query()).held ?? []).map((l) => l.name));
     for (const k of keys.filter((k) => String(k).startsWith('tab:'))) {
       if (!held.has(`quanta-${k}`)) {
@@ -663,17 +680,13 @@ export async function unlock(password: string): Promise<Session> {
         await tx('kv', 'readwrite', (st) => st.delete(k));
       }
     }
-    if (crashed) {
-      for (const seed of seeds) {
-        const f = await getFloor(s.address, seed);
-        // Never skip into the leaves held back for rotation.
-        const cap = seed === seeds[0] ? Math.max(f, SEND_LIMIT) : f + UNCLEAN_MARGIN;
-        await raiseFloor(s.address, seed, Math.min(f + UNCLEAN_MARGIN, cap));
-      }
+    if (!crashed) return;
+    if (deviceSeed) {
+      const f = await getFloor(address, deviceSeed);
+      await raiseFloor(address, deviceSeed, Math.min(f + UNCLEAN_MARGIN, Math.max(f, SEND_LIMIT)));
     }
+    for (const seed of others) await raiseFloor(address, seed, (await getFloor(address, seed)) + UNCLEAN_MARGIN);
   });
-  startHeartbeat();
-  return session;
 }
 
 const TAB = `tab:${crypto.randomUUID()}`;
@@ -706,7 +719,17 @@ export type Status = 'setup' | 'pending' | 'active' | 'removed' | 'superseded';
 export async function sync(session: Session): Promise<{ session: Session; status: Status }> {
   if (!(await isDeployed(session.address))) return { session, status: session.setup ? 'setup' : 'removed' };
   const all = await devices(session.address);
-  const own = all.find((d) => ownEpoch(session, d.pkSeed) >= 0);
+  // devices() merges both providers for warnings. Our own entry must be one
+  // both report identically: one lying provider must not move our slot or
+  // counter.
+  let own = all.find((d) => ownEpoch(session, d.pkSeed) >= 0);
+  if (own) {
+    const [root, pkSeed] = await readKey(session.address, own.slot, crossCheck);
+    const [root1, pkSeed1] = await readKey(session.address, own.slot);
+    if (!same(root, own.root) || !same(pkSeed, own.pkSeed) || !same(root1, own.root) || !same(pkSeed1, own.pkSeed)) {
+      throw new Error('The two network providers disagree about this device. Try again later.');
+    }
+  }
   if (!own) {
     if (!session.setup) return { session, status: 'removed' };
     // Our pending restore was overtaken: the recovery key moved on without us.
@@ -746,8 +769,10 @@ export async function sync(session: Session): Promise<{ session: Session; status
   // provider agrees; a counter beyond the tree is ignored outright.
   const local = await getFloor(address, seed);
   if (own.nextLeaf > local && own.nextLeaf <= 1 << HEIGHT) {
-    const [, , other] = await readKey(address, own.slot, crossCheck).catch(() => [0, 0, 0] as const);
-    const next = Math.min(own.nextLeaf, Number(other)); // both providers must agree on any raise
+    const [[, , a], [, , b]] = await Promise.all([readKey(address, own.slot), readKey(address, own.slot, crossCheck)]).catch(
+      () => [[0, 0, 0], [0, 0, 0]] as const,
+    );
+    const next = Math.min(Number(a), Number(b)); // both providers must agree on any raise
     if (next > local) await withSigner(() => raiseFloor(address, seed, next));
   }
   return { session, status: own.activeAfter * 1000 > Date.now() ? 'pending' : 'active' };
@@ -937,6 +962,7 @@ function friendly(e: unknown): Error {
   if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
   if (/rate limited/.test(text)) return new Error('Too many requests. Wait a minute and try again.');
   if (/used up for today/.test(text)) return new Error('PAYMASTER: the free recovery reset is used up for today.');
+  if (/recent recovery reset/.test(text)) return new Error('A recovery reset failed recently. Try again in an hour.');
   // Never show text from the relayer or an RPC: it could be crafted to mislead.
   return new Error('The network could not take this transaction. Try again in a few minutes.');
 }
@@ -983,7 +1009,7 @@ export async function reconcile(session: Session) {
     }
     const r = await findOp(a.userOpHash, latest - LOOKBACK);
     if (r) {
-      await record({ ...a, ...r, status: r.success ? 'success' : 'failed' });
+      await record({ ...a, ...r, status: r.success ? 'success' : 'failed', surprise: a.status !== 'pending' && r.success });
     } else if ((a.status === 'pending' || a.status === 'refused') && a.nonce !== undefined) {
       // The nonce moved on but no event was found. That should mean another
       // operation took the nonce, but a lying or lagging RPC can hide a landed
@@ -1009,6 +1035,13 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   await reconcile(session).catch(() => {});
   if ((await activity()).some((a) => a.status === 'pending' && Date.now() - a.time < PENDING_HOLD_MS)) {
     throw new Error('Your last transaction is still confirming. Check Activity, then try again.');
+  }
+  // A transaction reported as not sent that landed after all: say so once
+  // before signing anything else, so nobody pays twice on a wrong answer.
+  const surprise = (await activity()).find((a) => a.surprise);
+  if (surprise) {
+    await record({ ...surprise, surprise: false });
+    throw new Error('A transaction you were told was not sent went through after all. Check Activity before sending again.');
   }
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
   // Every signature spends a leaf, even one the relayer then refuses, so wait
@@ -1060,8 +1093,9 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
       publicClient.getBalance({ address: session.address }),
       publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [session.address] }),
     ]);
+    // The deposit can pay the fee but not the amount sent.
     const value = calls.reduce((t, c) => t + (c.value ?? 0n), 0n);
-    if (balance + deposit < maxFee + value) throw new Error('Not enough APE to cover the network fee.');
+    if (balance < value + (maxFee > deposit ? maxFee - deposit : 0n)) throw new Error('Not enough APE to cover the amount and the network fee.');
   }
   return { account, op, maxFee };
 }
@@ -1097,8 +1131,11 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
       // is settled from the chain by nonce, so a retry can never pay twice.
       // Never delete a signed record: a lying relayer could have broadcast it
       // anyway. Mark it, and reconcile still settles it from the chain.
-      if (refused(e)) await record({ ...a, status: 'refused' });
-      throw friendly(e);
+      if (refused(e)) {
+        await record({ ...a, status: 'refused' });
+        throw friendly(e);
+      }
+      throw new Error('This transaction may have been sent. Check Activity before trying again.');
     });
   if (!same(returned, userOpHash)) throw new Error('The relayer answered for a different operation. Check Activity.');
 

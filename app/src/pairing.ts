@@ -36,7 +36,7 @@ export const SECRET_CHARS = 18;
 export const CHECK_CHARS = 2;
 export const LINK_CHARS = SECRET_CHARS + CHECK_CHARS;
 /** The new device stops showing a code after this, well before the mailbox forgets it. */
-export const CODE_LIFETIME_MS = 14 * 60_000;
+export const CODE_LIFETIME_MS = 10 * 60_000;
 export const CONFIRM_CHARS = 12;
 
 // Every input is converted to bytes explicitly before hashing.

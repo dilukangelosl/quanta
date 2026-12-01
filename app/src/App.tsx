@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { formatEther, isAddress, parseEther, type Address } from 'viem';
+import { BaseError, formatEther, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
 import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
+
+/** Our own messages as they are; anything from the network as a fixed string, never its text. */
+const message = (e: unknown) =>
+  e instanceof BaseError || !(e instanceof Error) ? 'The network did not answer as expected. Try again shortly.' : e.message;
 
 const EXPLORER = 'https://apescan.io';
 const IDLE_LOCK_MS = 15 * 60_000;
@@ -34,7 +38,7 @@ export default function App() {
       setStatus(r.status);
       setSyncError('');
     } catch (e) {
-      setSyncError((e as Error).message);
+      setSyncError(message(e));
     }
     setSession(s);
     setView('home');
@@ -209,7 +213,7 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
     try {
       onDone(await W.createWallet(words.join(' '), pw, expected));
     } catch (e) {
-      setError((e as Error).message);
+      setError(message(e));
       setStep('password');
     }
   }
@@ -295,7 +299,7 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
     try {
       onDone(await W.restoreWallet(phrase, pw, expected));
     } catch (e) {
-      setError((e as Error).message);
+      setError(message(e));
       setBusy(false);
     }
   }
@@ -356,7 +360,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       setDevice(d);
       setStep('code');
     } catch (e) {
-      setError((e as Error).message);
+      setError(message(e));
       setStep('password');
     }
   }
@@ -371,7 +375,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       setDevice(d);
       setStep('code');
     } catch (e) {
-      setError((e as Error).message);
+      setError(message(e));
       setStep('expired');
     }
   }
@@ -388,7 +392,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
         if (offers.length) setSeen((old) => [...old, ...offers.filter((o) => !old.some((x) => JSON.stringify(x) === JSON.stringify(o)))]);
         if (offers.length && step === 'code') setStep('confirm');
       } catch (e) {
-        setError((e as Error).message);
+        setError(message(e));
         setStep('expired');
       }
     }, 3000);
@@ -402,7 +406,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
       const fresh = await W.pollLink(link!.id, device!, link!.secret).catch(() => [] as W.LinkOffer[]);
       setOffer(await W.checkLink(device!, link!.secret, fresh.length ? fresh : seen, typed));
     } catch (err) {
-      setError((err as Error).message);
+      setError(message(err));
     }
   }
 
@@ -410,7 +414,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     try {
       onDone(await W.saveLink(device!, offer!, pw, expected));
     } catch (err) {
-      setError((err as Error).message);
+      setError(message(err));
     }
   }
 
@@ -443,7 +447,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
           <p className="muted small">Your other device will show six words. They must be exactly:</p>
           <p className="code small-code">{device && W.deviceFingerprint(device, link.secret)}</p>
           <p className="muted small">
-            Only type this into your own Quanta wallet. Nobody from Quanta will ever ask you for it. It expires in 15
+            Only type this into your own Quanta wallet. Nobody from Quanta will ever ask you for it. It expires in 10
             minutes.
           </p>
         </>
@@ -452,8 +456,8 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
         <div className="note">
           <strong>This device will join account</strong>
           <p className="code small-code">{offer.address}</p>
-          Check your other device shows the same address under Devices, then finish. If it differs, stop: someone else
-          answered your code.
+          Check this is your wallet's address, the one your other device shows on its Home screen and you receive funds
+          at, then finish. If it is not, stop: someone else answered your code.
           {error && <p className="error">{error}</p>}
           <div className="row">
             <button type="button" className="secondary" onClick={onBack}>
@@ -499,7 +503,7 @@ function Unlock({ onDone, go }: { onDone: (s: W.Session) => void; go: (v: View) 
     try {
       onDone(await W.unlock(pw));
     } catch (err) {
-      setError((err as Error).message);
+      setError(message(err));
       setBusy(false);
     }
   }
@@ -575,7 +579,7 @@ function Home(props: {
     try {
       await fn();
     } catch (e) {
-      alert((e as Error).message);
+      alert(message(e));
     } finally {
       setBusy('');
       refresh();
@@ -770,7 +774,7 @@ function DevicesCard(props: {
       await fn();
       setPassword('');
     } catch (err) {
-      setError((err as Error).message);
+      setError(message(err));
     } finally {
       setWorking(false);
       props.onBusy(false);
@@ -795,7 +799,7 @@ function DevicesCard(props: {
       setConfirmCode(await W.approveLink(props.session, pending!));
       setPending(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(message(err));
     } finally {
       setWorking(false);
       props.onBusy(false);
@@ -956,7 +960,7 @@ function SendCard(props: {
     try {
       setReview(await W.prepareSend(props.session, to as Address, value!));
     } catch (e) {
-      setStatus({ kind: 'error', text: (e as Error).message.slice(0, 240) });
+      setStatus({ kind: 'error', text: message(e).slice(0, 240) });
     } finally {
       setQuoting(false);
     }
@@ -975,7 +979,7 @@ function SendCard(props: {
       setPassword('');
       setReview(null);
     } catch (e) {
-      setStatus({ kind: 'error', text: (e as Error).message.slice(0, 240) });
+      setStatus({ kind: 'error', text: message(e).slice(0, 240) });
       // Never offer to resubmit the same operation; review again from scratch.
       if ((e as Error).message !== 'Wrong password') setReview(null);
     } finally {

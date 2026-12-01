@@ -616,19 +616,26 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // and the check below can decide.
             const at = txNonce;
             if ((await publicClient.getTransactionCount({ address: wallet.account.address })) === at) {
-              const burn = await Promise.resolve()
+              await Promise.resolve()
                 .then(() =>
                   serial(async () => {
                     // A later relay signed at this nonce owns it now: let its own settle decide.
                     if (signedAt.get(at) !== txHash) return;
                     if ((await publicClient.getTransactionCount({ address: wallet.account.address, blockTag: 'pending' })) !== at) return;
                     signedAt.set(at, '0x');
-                    return wallet.sendTransaction({ to: wallet.account.address, value: 0n, nonce: at });
+                    // Signed here and sent once without retries, like every relay.
+                    const req = await wallet.prepareTransactionRequest({ to: wallet.account.address, value: 0n, nonce: at });
+                    const raw = await wallet.signTransaction(req as never);
+                    await sender.request({ method: 'eth_sendRawTransaction', params: [raw] });
                   }),
                 )
                 .catch(() => undefined);
-              // Waited for outside the queue, so a slow RPC never stalls other relays.
-              if (burn) await publicClient.waitForTransactionReceipt({ hash: burn, timeout: 60_000 }).catch(() => {});
+            }
+            // Burned, or a later relay owns the nonce: either way wait (outside
+            // the queue, bounded) for the nonce to be used before deciding.
+            for (let i = 0; i < 24; i++) {
+              if ((await publicClient.getTransactionCount({ address: wallet.account.address }).catch(() => at)) > at) break;
+              await new Promise((r) => setTimeout(r, 5000));
             }
             const blockNumber = await publicClient.getBlockNumber();
             const [n, opNonce] = await Promise.all([

@@ -32,7 +32,7 @@ import {
   toPackedUserOperation,
   type UserOperation,
 } from 'viem/account-abstraction';
-import { FACTORY, ACCOUNT_CODEHASH, factoryAbi } from '../src/contracts.ts';
+import { FACTORY, ACCOUNT_CODEHASH, accountAddress, factoryAbi } from '../src/contracts.ts';
 
 // Gas the relayer is willing to front per operation. Deploying an account costs
 // about 1.3M gas and XMSS validation 190k to 260k depending on the digest. The
@@ -41,6 +41,11 @@ const VERIFICATION_GAS_DEPLOYED = 350_000n;
 const VERIFICATION_GAS_WITH_DEPLOY = 1_700_000n;
 const MAX_CALL_GAS = 3_000_000n;
 const UNDEPLOYED_CALL_GAS = 200_000n;
+// Canonical Quanta signature: 32 * (5 + 67 + height), height at most 20.
+const MAX_SIGNATURE_BYTES = 32 * (5 + 67 + 20);
+// Per client, per instance. Put a platform rate limit (Vercel Firewall) in
+// front for anything shared; this only stops one client hammering one process.
+const RATE_LIMIT_PER_MINUTE = 60;
 
 type RpcRequest = { id?: unknown; method?: string; params?: unknown[] };
 type RpcOp = Record<string, Hex | Address | null | undefined>;
@@ -61,6 +66,16 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const wallet = createWalletClient({ chain: apeChain, transport, account: privateKeyToAccount(key as Hex) });
   const receipts = new Map<Hex, Hex>();
   const inFlight = new Set<Address>();
+  let window = 0;
+  const hits = new Map<string, number>();
+
+  function limited(client: string) {
+    const now = Math.floor(Date.now() / 60_000);
+    if (now !== window) (window = now), hits.clear();
+    const n = (hits.get(client) ?? 0) + 1;
+    hits.set(client, n);
+    return n > RATE_LIMIT_PER_MINUTE;
+  }
 
   function parseOp(raw: unknown): UserOperation<'0.7'> {
     if (!raw || typeof raw !== 'object') throw new RpcError('missing user operation');
@@ -76,9 +91,10 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       return v as Hex;
     };
     if (o.paymaster) throw new RpcError('paymasters are not supported');
+    if (o.factory !== undefined && o.factory !== null && typeof o.factory !== 'string') throw new RpcError('bad factory');
     const sender = o.sender;
     if (typeof sender !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(sender)) throw new RpcError('bad sender');
-    return {
+    const op = {
       sender: sender as Address,
       nonce: big('nonce'),
       factory: (o.factory || undefined) as Address | undefined,
@@ -91,6 +107,10 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       maxPriorityFeePerGas: big('maxPriorityFeePerGas'),
       signature: hex('signature'),
     };
+    if ((op.signature.length - 2) / 2 > MAX_SIGNATURE_BYTES) throw new RpcError('signature too long');
+    if (op.factory && op.factoryData === '0x') throw new RpcError('bad factoryData');
+    if (op.maxFeePerGas >= 1n << 128n || op.maxPriorityFeePerGas >= 1n << 128n) throw new RpcError('bad fees');
+    return op;
   }
 
   function checkEntryPoint(ep: unknown) {
@@ -111,15 +131,17 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     if (!op.factory || op.factory.toLowerCase() !== FACTORY.toLowerCase()) {
       throw new RpcError('undeployed sender must use the Quanta factory');
     }
-    const { functionName, args } = decodeFunctionData({ abi: factoryAbi, data: op.factoryData! });
-    if (functionName !== 'createAccount') throw new RpcError('bad factory call');
-    const predicted = await publicClient.readContract({
-      address: FACTORY,
-      abi: factoryAbi,
-      functionName: 'getAddress',
-      args,
-    });
-    if (predicted.toLowerCase() !== op.sender.toLowerCase()) throw new RpcError('factory data does not match sender');
+    let decoded;
+    try {
+      decoded = decodeFunctionData({ abi: factoryAbi, data: op.factoryData! });
+    } catch {
+      throw new RpcError('bad factory call');
+    }
+    if (decoded.functionName !== 'createAccount') throw new RpcError('bad factory call');
+    const [root, pkSeed, height] = decoded.args;
+    if (accountAddress(root, pkSeed, height).toLowerCase() !== op.sender.toLowerCase()) {
+      throw new RpcError('factory data does not match sender');
+    }
     return false;
   }
 
@@ -147,11 +169,13 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   }
 
   async function send(op: UserOperation<'0.7'>) {
-    await checkIsQuanta(op);
+    // Free checks first, so junk never costs an RPC call.
     if (op.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY || op.callGasLimit > MAX_CALL_GAS) {
       throw new RpcError('gas limits too high');
     }
     if (op.preVerificationGas < preVerificationGas(op)) throw new RpcError('preVerificationGas too low');
+    if (inFlight.has(op.sender)) throw new RpcError('an operation for this account is already pending', -32000);
+    await checkIsQuanta(op);
     const { baseFeePerGas } = await publicClient.getBlock();
     if (baseFeePerGas && op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
     if (inFlight.has(op.sender)) throw new RpcError('an operation for this account is already pending', -32000);
@@ -171,7 +195,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         args: [[toPackedUserOperation(op)], wallet.account.address],
       } as const;
       // Simulate right before sending; a revert here costs the relayer nothing.
-      await publicClient.simulateContract({ ...request, account: wallet.account });
+      try {
+        await publicClient.simulateContract({ ...request, account: wallet.account });
+      } catch (e) {
+        throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
+      }
       const tx = await wallet.writeContract({ ...request, maxFeePerGas: op.maxFeePerGas, maxPriorityFeePerGas: 0n });
       receipts.set(hash, tx);
       publicClient
@@ -181,7 +209,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       return hash;
     } catch (e) {
       inFlight.delete(op.sender);
-      throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
+      if (e instanceof RpcError) throw e;
+      console.error(e); // details stay in the logs, never in the reply
+      throw new RpcError('relayer could not submit, try again shortly', -32000);
     }
   }
 
@@ -195,22 +225,22 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       args: { userOpHash: hash as Hex },
       fromBlock: latest > 5_000n ? latest - 5_000n : 0n,
     });
-    let txHash = logs[0]?.transactionHash ?? receipts.get(hash as Hex);
+    const txHash = logs[0]?.transactionHash ?? receipts.get(hash as Hex);
     if (!txHash) return null;
     const r = await publicClient.getTransactionReceipt({ hash: txHash }).catch(() => null);
     if (!r) return null;
-    const ev = logs[0]?.args;
-    if (!ev) return null;
-    txHash = r.transactionHash;
+    // A bundle that reverted on chain emits no event; report it as failed
+    // instead of leaving the client waiting forever.
+    const ev = logs[0]?.args ?? {};
     return {
       userOpHash: hash,
       entryPoint: entryPoint07Address,
-      sender: ev.sender,
-      nonce: toHex(ev.nonce!),
-      paymaster: ev.paymaster,
-      actualGasCost: toHex(ev.actualGasCost!),
-      actualGasUsed: toHex(ev.actualGasUsed!),
-      success: ev.success,
+      sender: ev.sender ?? null,
+      nonce: ev.nonce === undefined ? null : toHex(ev.nonce),
+      paymaster: ev.paymaster ?? null,
+      actualGasCost: toHex(ev.actualGasCost ?? 0n),
+      actualGasUsed: toHex(ev.actualGasUsed ?? 0n),
+      success: ev.success === true,
       logs: [],
       receipt: {
         ...r,
@@ -225,20 +255,23 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     };
   }
 
-  // Surface the EntryPoint's FailedOp reason (e.g. "AA23 reverted") instead of a generic revert.
+  // Surface the EntryPoint's FailedOp reason (e.g. "AA23 reverted"); anything
+  // else is logged and reported generically so RPC details do not leak.
   function revertReason(e: unknown) {
     if (e instanceof BaseError) {
       const r = e.walk((x) => x instanceof ContractFunctionRevertedError);
       if (r instanceof ContractFunctionRevertedError && r.data) {
         return `${r.data.errorName}(${(r.data.args ?? []).map(String).join(', ')})`;
       }
-      return e.shortMessage;
     }
-    return String(e);
+    console.error(e);
+    return 'reverted';
   }
 
-  return async function handle(body: RpcRequest) {
+  /** @param client caller identity for rate limiting, usually the IP address. */
+  return async function handle(body: RpcRequest, client = 'local') {
     const id = body?.id ?? null;
+    if (limited(client)) return { jsonrpc: '2.0', id, error: { code: -32005, message: 'rate limited' } };
     try {
       const p = Array.isArray(body?.params) ? body.params : [];
       let result: unknown;

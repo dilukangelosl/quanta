@@ -16,10 +16,13 @@ function relayer(env: Record<string, string>): Plugin {
       const handle = createRelayer(env);
       server.middlewares.use('/api/relay', async (req, res) => {
         let body = '';
-        for await (const chunk of req) body += chunk;
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 64 * 1024) return void ((res.statusCode = 413), res.end());
+        }
         let out;
         try {
-          out = await handle(JSON.parse(body));
+          out = await handle(JSON.parse(body), req.socket.remoteAddress);
         } catch {
           out = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } };
         }

@@ -13,7 +13,7 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 | Chain | Contract | Address |
 | --- | --- | --- |
 | ApeChain (33139) | QuantaFactory v5.1 | [`0xfFf139c0686507b29070c40629B8b4811E839096`](https://apescan.io/address/0xfFf139c0686507b29070c40629B8b4811E839096#code) |
-| ApeChain (33139) | QuantaRescue v5.1 | [`0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673`](https://apescan.io/address/0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673#code) |
+| ApeChain (33139) | QuantaPaymaster v5.2 | [`0xe258678e675a73B51ad8bdB41567788e5d189913`](https://apescan.io/address/0xe258678e675a73B51ad8bdB41567788e5d189913#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
 Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0xfFf139c0686507b29070c40629B8b4811E839096). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
@@ -30,12 +30,12 @@ Every device gets its own key. Your 24 words are a recovery key, not something a
 2. **Fund and activate.** Send APE to your address, then press Activate. One transaction, signed with the recovery key, deploys the account and registers this device. A new account costs roughly 0.2 APE in fees. After that the app wipes the phrase; the paper copy is the only one.
 3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be; confirm with your password and the wallet signs exactly what you reviewed.
 4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code. Type it under Devices on a device you already have, with your password, and approve. That device shows an 8 character code; type it on the new device to finish. The new device never sees your phrase. It can sign 24 hours later; until then every other device shows it, so a device approved by mistake or by trickery can be removed before it acts.
-5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That first removes every device (the relayer pays this step, so a thief can not stop it by emptying the account), then rotates the recovery key and registers the new device. No device can touch the recovery key.
+5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That first removes every device (a paymaster pays this step, so a thief can not stop it by emptying the account), then rotates the recovery key and registers the new device. No device can touch the recovery key.
 6. **Watch key health.** Each device has 1,024 signatures per key set. Rotate when fewer than 64 are left; the last 4 are kept for the rotation itself.
 
 Where to run it:
 
-* **Desktop:** the Chrome extension in `app/dist-ext` (`npm run build:extension`, then load it unpacked or publish it). Its storage is private to the extension and survives clearing browsing data.
+* **Desktop:** the Chrome extension in `app/dist-ext` (`npm run build:extension`, then load it unpacked or publish it). Its storage is private to the extension and survives clearing browsing data. Loaded unpacked from your own build it runs only that code; a store install updates itself.
 * **Mobile:** open the site and use *Add to Home Screen*, and keep using the installed app (on iOS its storage is separate from Safari's). The browser will not evict it automatically, but deleting the app, clearing its site data or uninstalling the extension deletes that device's key: remove it from another device and keep your recovery phrase.
 
 The extension is the most trusted way to run Quanta: its code is fixed at install time. The website and the installed mobile app load their code from the server each time, so they trust whoever runs the server not to ship malicious code.
@@ -91,7 +91,8 @@ Validation costs roughly 205k gas, plus about 2.7k calldata bytes for the signat
 | `src/XMSS.sol` | Winternitz plus Merkle verifier |
 | `src/QuantaAccount.sol` | The ERC 4337 account, one key slot per device |
 | `src/QuantaFactory.sol` | CREATE2 factory used as the initCode factory |
-| `src/QuantaRescue.sol` | Funds a deposit and runs one operation atomically (recovery resets) |
+| `src/QuantaPaymaster.sol` | Pays for a recovery key's reset of every device, once per account every 30 days |
+| `src/QuantaRescue.sol` | v5.1 helper for funded resets, superseded by the paymaster |
 | `sdk/` | TypeScript key generation, signing and the stateful `Signer` |
 | `native/` | Rust `quanta-keygen`, parallel key tree derivation for large trees |
 | `app/` | The wallet (web, installable on mobile, and the Chrome extension) |

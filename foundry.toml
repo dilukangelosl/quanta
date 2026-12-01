@@ -10,3 +10,8 @@ fs_permissions = [{ access = "read", path = "./test/vectors" }]
 
 [fuzz]
 runs = 512
+
+[fmt]
+# Kept byte identical to the source verified for the v2 deployment. Any
+# reformat changes the metadata hash and breaks the exact match.
+ignore = ["src/XMSS.sol", "src/QuantaFactory.sol"]

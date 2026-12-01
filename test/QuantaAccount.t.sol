@@ -81,14 +81,34 @@ contract QuantaAccountTest is Test {
         assertEq(account.nextLeaf(), 0, "failed validation consumed a leaf");
     }
 
+    /// Any single bit flip anywhere, head words included, fails cleanly.
     function testFuzz_RejectsAnyBitFlip(uint256 bit) public {
         (, bytes32 message, bytes memory sig) = _case(0);
-        // Only flip bits inside the ots and path payload (skip abi head and length words).
-        uint256 payloadStart = 4 * 32;
-        uint256 b = payloadStart + bound(bit, 0, (sig.length - payloadStart) * 8 - 1) / 8;
-        if (b >= payloadStart + 67 * 32 && b < payloadStart + 68 * 32) return; // path length word
-        sig[b] = sig[b] ^ bytes1(uint8(1) << uint8(bit % 8));
+        bit = bound(bit, 0, sig.length * 8 - 1);
+        sig[bit / 8] = sig[bit / 8] ^ bytes1(uint8(1) << uint8(bit % 8));
         assertEq(_validate(sig, message), 1);
+        assertEq(account.nextLeaf(), 0);
+    }
+
+    function test_RejectsNonCanonicalEncodings() public {
+        (, bytes32 message, bytes memory sig) = _case(0);
+        assertEq(_validate(bytes.concat(sig, bytes32(0)), message), 1, "trailing bytes");
+        assertEq(_validate("", message), 1, "empty");
+        assertEq(_validate(new bytes(31), message), 1, "short");
+        bytes memory dirty = bytes.concat(sig);
+        dirty[0] = 0x01; // leaf word with high bits set
+        assertEq(_validate(dirty, message), 1, "dirty leaf");
+        assertEq(_validate(sig, message), 0, "canonical form still valid");
+    }
+
+    function test_SignatureIsBoundToItsRoot() public {
+        (, bytes32 message, bytes memory sig) = _case(0);
+        // Same seed and leaf keys, but the account expects another root.
+        QuantaAccount other = new QuantaAccount(ENTRY_POINT, keccak256("other root"), pkSeed, height);
+        PackedUserOperation memory op;
+        op.signature = sig;
+        vm.prank(ENTRY_POINT);
+        assertEq(other.validateUserOp(op, message, 0), 1);
     }
 
     function test_RejectsWrongLeafField() public {
@@ -129,7 +149,7 @@ contract QuantaAccountTest is Test {
         account.executeBatch(calls);
     }
 
-    function test_RotateOnlyBySelfAndNeverBackToOldRoot() public {
+    function test_RotateOnlyBySelfAndNeverBackToOldSeed() public {
         vm.expectRevert(QuantaAccount.NotSelf.selector);
         account.rotateKey(bytes32(uint256(1)), bytes32(uint256(2)), 10);
 
@@ -140,9 +160,12 @@ contract QuantaAccountTest is Test {
         assertEq(account.root(), bytes32(uint256(1)));
         assertEq(account.nextLeaf(), 0);
 
+        // The old seed is refused even under a new root and height.
         vm.prank(ENTRY_POINT);
         vm.expectRevert(QuantaAccount.InvalidKey.selector);
-        account.execute(address(account), 0, abi.encodeCall(QuantaAccount.rotateKey, (root, pkSeed, height)));
+        account.execute(
+            address(account), 0, abi.encodeCall(QuantaAccount.rotateKey, (keccak256("new root"), pkSeed, height + 1))
+        );
     }
 
     function test_RejectsBadKeys() public {
@@ -154,10 +177,10 @@ contract QuantaAccountTest is Test {
 
     function test_FactoryIsDeterministicAndIdempotent() public {
         QuantaFactory f = new QuantaFactory(ENTRY_POINT);
-        address predicted = f.getAddress(root, pkSeed, height, 7);
-        assertEq(address(f.createAccount(root, pkSeed, height, 7)), predicted);
-        assertEq(address(f.createAccount(root, pkSeed, height, 7)), predicted);
-        assertTrue(f.getAddress(keccak256("other"), pkSeed, height, 7) != predicted, "key not bound to address");
+        address predicted = f.getAddress(root, pkSeed, height);
+        assertEq(address(f.createAccount(root, pkSeed, height)), predicted);
+        assertEq(address(f.createAccount(root, pkSeed, height)), predicted);
+        assertTrue(f.getAddress(keccak256("other"), pkSeed, height) != predicted, "key not bound to address");
     }
 
     function test_GasValidateUserOp() public {

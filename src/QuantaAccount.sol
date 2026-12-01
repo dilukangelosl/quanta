@@ -50,9 +50,11 @@ contract QuantaAccount {
     uint32 public nextLeaf;
     /// Height of the current key tree: it holds 2**height one time keys.
     uint8 public height;
-    /// Every root this account has ever used. A retired tree can never come
-    /// back, because reinstalling it would reset nextLeaf and reopen its leaves.
-    mapping(bytes32 => bool) public usedRoots;
+    /// Every public seed this account has ever used. The SDK derives the seed
+    /// from master, chain id, epoch and height, the same inputs as the one time
+    /// keys, so a retired key set can never come back with nextLeaf reset,
+    /// even under a different root or height.
+    mapping(bytes32 => bool) public usedSeeds;
 
     event KeyRotated(bytes32 indexed root, bytes32 pkSeed, uint8 height);
 
@@ -73,9 +75,9 @@ contract QuantaAccount {
     receive() external payable {}
 
     /// @notice Called by the EntryPoint during the validation phase.
-    /// @dev Signature layout: abi.encode(uint32 leaf, bytes32[67] ots, bytes32[height] path).
-    ///      Returns SIG_VALIDATION_FAILED for any well formed but invalid
-    ///      signature so bundlers can drop it cheaply; malformed encodings revert.
+    /// @dev Signature layout: abi.encode(uint32 leaf, bytes32[] ots, bytes32[] path)
+    ///      with 67 ots entries and `height` path entries, canonically encoded.
+    ///      Anything else, malformed or merely padded, returns SIG_VALIDATION_FAILED.
     function validateUserOp(PackedUserOperation calldata userOp, bytes32 userOpHash, uint256 missingAccountFunds)
         external
         onlyEntryPoint
@@ -135,16 +137,26 @@ contract QuantaAccount {
     }
 
     function _validateSignature(bytes calldata signature, bytes32 userOpHash) internal returns (uint256) {
-        (uint32 leaf, bytes32[] memory ots, bytes32[] memory path) =
-            abi.decode(signature, (uint32, bytes32[], bytes32[]));
-
-        uint8 h = height;
-        if (leaf < nextLeaf || uint256(leaf) >= (uint256(1) << h) || ots.length != XMSS.LEN || path.length != h) {
+        uint256 h = height;
+        // Exactly one byte string is accepted per (leaf, ots, path): the canonical
+        // encoding. Checking every head word up front also means abi.decode below
+        // can not revert, and a bundler can not pad or re encode a pending op.
+        uint256 otsAt = 0x60;
+        uint256 pathAt = otsAt + 0x20 + XMSS.LEN * 0x20;
+        if (signature.length != pathAt + 0x20 + h * 0x20) return SIG_VALIDATION_FAILED;
+        uint256 leafWord = uint256(bytes32(signature[0:32]));
+        if (
+            uint256(bytes32(signature[32:64])) != otsAt || uint256(bytes32(signature[64:96])) != pathAt
+                || uint256(bytes32(signature[otsAt:otsAt + 32])) != XMSS.LEN
+                || uint256(bytes32(signature[pathAt:pathAt + 32])) != h || leafWord < nextLeaf || leafWord >> h != 0
+        ) {
             return SIG_VALIDATION_FAILED;
         }
 
-        bytes32 seed = pkSeed;
-        if (XMSS.computeRoot(seed, leaf, userOpHash, ots, path) != root) return SIG_VALIDATION_FAILED;
+        (uint32 leaf, bytes32[] memory ots, bytes32[] memory path) =
+            abi.decode(signature, (uint32, bytes32[], bytes32[]));
+        bytes32 r = root;
+        if (XMSS.computeRoot(pkSeed, r, leaf, userOpHash, ots, path) != r) return SIG_VALIDATION_FAILED;
 
         // Burn this leaf and every skipped one before anything else can run.
         nextLeaf = leaf + 1;
@@ -155,8 +167,8 @@ contract QuantaAccount {
         if (newRoot == bytes32(0) || newPkSeed == bytes32(0) || newHeight == 0 || newHeight > MAX_HEIGHT) {
             revert InvalidKey();
         }
-        if (usedRoots[newRoot]) revert InvalidKey();
-        usedRoots[newRoot] = true;
+        if (usedSeeds[newPkSeed]) revert InvalidKey();
+        usedSeeds[newPkSeed] = true;
         root = newRoot;
         pkSeed = newPkSeed;
         height = newHeight;

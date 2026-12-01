@@ -33,24 +33,33 @@ library XMSS {
     /// @notice Recomputes the Merkle root implied by a signature.
     /// @dev Callers must check `ots.length == LEN`, `path.length == height`
     ///      and `leaf < 2**height` beforehand; this function assumes it.
-    function computeRoot(bytes32 pkSeed, uint32 leaf, bytes32 message, bytes32[] memory ots, bytes32[] memory path)
+    ///      `root` is the root the caller expects: it is bound into the message
+    ///      digest, so a signature made for one tree never verifies in another.
+    function computeRoot(
+        bytes32 pkSeed,
+        bytes32 root,
+        uint32 leaf,
+        bytes32 message,
+        bytes32[] memory ots,
+        bytes32[] memory path
+    ) internal pure returns (bytes32) {
+        return _rootFromPath(pkSeed, leaf, _leafFromSignature(pkSeed, root, leaf, message, ots), path);
+    }
+
+    function messageDigest(bytes32 pkSeed, bytes32 root, uint32 leaf, bytes32 message)
         internal
         pure
         returns (bytes32)
     {
-        return _rootFromPath(pkSeed, leaf, _leafFromSignature(pkSeed, leaf, message, ots), path);
+        return keccak256(abi.encodePacked(pkSeed, DOMAIN_MSG, leaf, root, message));
     }
 
-    function messageDigest(bytes32 pkSeed, uint32 leaf, bytes32 message) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked(pkSeed, DOMAIN_MSG, leaf, message));
-    }
-
-    function _leafFromSignature(bytes32 pkSeed, uint32 leaf, bytes32 message, bytes32[] memory ots)
+    function _leafFromSignature(bytes32 pkSeed, bytes32 root, uint32 leaf, bytes32 message, bytes32[] memory ots)
         private
         pure
         returns (bytes32)
     {
-        uint256 d = uint256(messageDigest(pkSeed, leaf, message));
+        uint256 d = uint256(messageDigest(pkSeed, root, leaf, message));
         bytes32[LEN] memory pk;
         uint256 checksum;
 

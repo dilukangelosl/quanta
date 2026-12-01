@@ -389,15 +389,17 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         return topUp;
       };
       const day = Math.floor(Date.now() / 86_400_000);
+      // Every paid reset counts, even one predicted to need nothing: the
+      // deposit can drain before it lands and QuantaRescue then adds more.
       const budget = async () => {
-        if (!topUp) return;
+        if (!op.paymaster) return;
         if (await store.get(`topupacct:${day}:${key}`)) throw new RpcError('recovery sponsorship for this account is used up for today; try again tomorrow', NOT_SENT);
         const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
         // Never more than a quarter of what the relayer holds, so sponsorship
         // can not leave it unable to relay anything else.
         const float = await publicClient.getBalance({ address: wallet.account.address });
         const cap = float / 4n < PAYMASTER_DAILY_TOPUP ? float / 4n : PAYMASTER_DAILY_TOPUP;
-        if (spent + topUp > cap) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
+        if (spent >= cap || spent + topUp > cap) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
         return spent;
       };
       await budget();
@@ -506,13 +508,22 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         publicClient
           .waitForTransactionReceipt({ hash: txHash!, ...(timeout ? { timeout } : {}) })
           .then(async (r) => {
+            // A recovery key operation that landed means the owner is restoring:
+            // lift any client ban a thief may have provoked on their network.
+            if (r.status === 'success' && slot === 0n && deployed) await store.put(`ban:${client}`, 0);
             // Paid reset landed: charge what QuantaRescue really added, not the
             // prediction, by comparing the paymaster's deposit across the block.
             if (r.status === 'success' && op.paymaster) {
               const at = (blockNumber: bigint) =>
                 publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address], blockNumber });
-              const deposited = parseEventLogs({ abi: entryPoint07Abi, eventName: 'Deposited', logs: r.logs }).find((l) => l.args.account.toLowerCase() === PAYMASTER.toLowerCase());
-              const added = deposited ? deposited.args.totalDeposit - (await at(r.blockNumber - 1n)) : 0n;
+              const deposited = parseEventLogs({ abi: entryPoint07Abi, eventName: 'Deposited', logs: r.logs }).find(
+                (l) => l.address.toLowerCase() === entryPoint07Address.toLowerCase() && l.args.account.toLowerCase() === PAYMASTER.toLowerCase(),
+              );
+              // Another transaction in the same block can move the deposit too:
+              // never count less than nothing or more than one prefund.
+              let added = deposited ? deposited.args.totalDeposit - (await at(r.blockNumber - 1n)) : 0n;
+              if (added < 0n) added = 0n;
+              if (added > prefund) added = prefund;
               if (added !== (charged ?? 0n)) {
                 const total = BigInt((await store.get<string>(`topup:${day}`)) ?? '0') + added - (charged ?? 0n);
                 await store.put(`topup:${day}`, (total > 0n ? total : 0n).toString());
@@ -523,7 +534,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // key and that client for a week (recovery resets excepted).
             if (r.status !== 'success') {
               // A reverted QuantaRescue call returned its value: give the budget back.
-              if (charged) {
+              if (charged !== undefined) {
                 const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
                 await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
                 await store.put(`topupacct:${day}:${key}`, 0);
@@ -629,7 +640,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           if (typeof p[0] !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(p[0])) throw new RpcError('bad address');
           // Optional second parameter: the nonce lane (0 is the recovery key's lock).
           // A device lane is also busy while a recovery operation is in flight.
-          result = inFlight.has(`${p[0].toLowerCase()}:0`) || (Number(p[1]) !== 0 && inFlight.has(p[0].toLowerCase()));
+          result = inFlight.has(`${p[0].toLowerCase()}:0`) || (!(p[1] !== undefined && p[1] !== '' && Number(p[1]) === 0) && inFlight.has(p[0].toLowerCase()));
           break;
         case 'eth_getUserOperationReceipt':
           result = await receipt(p[0]);

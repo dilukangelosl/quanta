@@ -56,20 +56,18 @@ function leafPublic(skSeed: Uint8Array, pkSeed: Uint8Array, leaf: number) {
 const node = (pkSeed: Uint8Array, level: number, index: number, l: Uint8Array, r: Uint8Array) =>
   H(pkSeed, u8(DOMAIN_NODE), u8(level), u32(index), l, r);
 
-/**
- * Derive key tree number `epoch` from a 32 byte master secret.
- * Use a new epoch for every rotation: the account refuses roots it has seen before.
- * Cost is 2**height * 67 * 15 hashes, so height 10 takes a few seconds in JS.
- */
-export function deriveKeyTree(master: Uint8Array, epoch: number, height: number): KeyTree {
+function seeds(master: Uint8Array, epoch: number, height: number) {
   if (master.length !== 32) throw new Error('master secret must be 32 bytes');
   if (!Number.isInteger(height) || height < 1 || height > MAX_HEIGHT) throw new Error('height out of range');
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new Error('epoch out of range');
-  const skSeed = H(utf8ToBytes('quanta.v1.sk'), u32(epoch), master);
-  const pkSeed = H(utf8ToBytes('quanta.v1.pk'), u32(epoch), master);
+  return {
+    skSeed: H(utf8ToBytes('quanta.v1.sk'), u32(epoch), master),
+    pkSeed: H(utf8ToBytes('quanta.v1.pk'), u32(epoch), master),
+  };
+}
 
-  const levels: Uint8Array[][] = [[]];
-  for (let i = 0; i < 1 << height; i++) levels[0].push(leafPublic(skSeed, pkSeed, i));
+function buildTree(skSeed: Uint8Array, pkSeed: Uint8Array, height: number, leaves: Uint8Array[]): KeyTree {
+  const levels: Uint8Array[][] = [leaves];
   for (let l = 1; l <= height; l++) {
     const prev = levels[l - 1];
     const cur: Uint8Array[] = [];
@@ -77,6 +75,46 @@ export function deriveKeyTree(master: Uint8Array, epoch: number, height: number)
     levels.push(cur);
   }
   return { root: levels[height][0], pkSeed, height, levels, skSeed };
+}
+
+/**
+ * Derive key tree number `epoch` from a 32 byte master secret.
+ * Use a new epoch for every rotation: the account refuses roots it has seen before.
+ * Cost is 2**height * 67 * 15 hashes: about 5s at height 10 in JS. For larger
+ * trees use the native quanta-keygen binary and {@link loadKeyTree}.
+ */
+export function deriveKeyTree(master: Uint8Array, epoch: number, height: number): KeyTree {
+  const { skSeed, pkSeed } = seeds(master, epoch, height);
+  const leaves: Uint8Array[] = [];
+  for (let i = 0; i < 1 << height; i++) leaves.push(leafPublic(skSeed, pkSeed, i));
+  return buildTree(skSeed, pkSeed, height, leaves);
+}
+
+/**
+ * Build a key tree from leaves computed by native/quanta-keygen.
+ * The leaf file is not trusted blindly: the first, last and `spotChecks`
+ * random leaves are recomputed here and must match, which catches a wrong
+ * master, epoch or height and any divergence in the native implementation.
+ */
+export function loadKeyTree(
+  master: Uint8Array,
+  epoch: number,
+  height: number,
+  leafBytes: Uint8Array,
+  spotChecks = 16,
+): KeyTree {
+  const { skSeed, pkSeed } = seeds(master, epoch, height);
+  const count = 1 << height;
+  if (leafBytes.length !== count * 32) throw new Error(`expected ${count * 32} bytes of leaves`);
+  const leaves: Uint8Array[] = [];
+  for (let i = 0; i < count; i++) leaves.push(leafBytes.slice(i * 32, i * 32 + 32));
+
+  const picks = new Uint32Array(spotChecks);
+  crypto.getRandomValues(picks);
+  for (const i of [0, count - 1, ...Array.from(picks, (x) => x % count)]) {
+    if (!equal(leafPublic(skSeed, pkSeed, i), leaves[i])) throw new Error(`leaf ${i} does not match this master secret`);
+  }
+  return buildTree(skSeed, pkSeed, height, leaves);
 }
 
 export interface RawSignature {

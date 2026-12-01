@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveKeyTree, signWithLeaf, verify, Signer, LEN } from '../src/xmss.ts';
+import { deriveKeyTree, loadKeyTree, signWithLeaf, verify, Signer, LEN } from '../src/xmss.ts';
 
 const master = new Uint8Array(32).fill(7);
 const tree = deriveKeyTree(master, 0, 3);
@@ -41,4 +41,13 @@ test('a failed persist withholds the signature and still burns the leaf', async 
   await assert.rejects(signer.sign(msg), /disk/);
   fail = false;
   assert.equal(signer.remaining, 7);
+});
+
+test('loadKeyTree accepts matching leaves and rejects tampered ones', () => {
+  const bytes = new Uint8Array(tree.levels[0].flatMap((l) => [...l]));
+  assert.deepEqual(loadKeyTree(master, 0, 3, bytes).root, tree.root);
+  assert.throws(() => loadKeyTree(master, 1, 3, bytes), /does not match/);
+  const bad = bytes.slice();
+  bad[7 * 32] ^= 1; // last leaf is always checked
+  assert.throws(() => loadKeyTree(master, 0, 3, bad), /does not match/);
 });

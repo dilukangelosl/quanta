@@ -94,7 +94,10 @@ export default function App() {
         )}
       </main>
       <footer className="foot">
-        {/Safari/.test(navigator.userAgent) && !/Chrome|Chromium|CriOS|Edg|Firefox|FxiOS/.test(navigator.userAgent) &&
+        {/* Every iOS browser runs on WebKit and has Safari's storage eviction. */}
+        {((/Safari/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|Firefox/.test(navigator.userAgent)) ||
+          /iP(hone|ad|od)/.test(navigator.userAgent) ||
+          (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) &&
           !window.matchMedia('(display-mode: standalone)').matches && (
           <p className="warn small">
             Safari can delete a website's storage after a week without visits. On iPhone or iPad, add Quanta to your

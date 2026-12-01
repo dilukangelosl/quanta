@@ -66,6 +66,8 @@ const RESTORE_MARGIN = 32;
 const RESTORE_WINDOW = 1024;
 /** Restores of never activated accounts start here; creating never signs this high. */
 const UNDEPLOYED_RESTORE_BASE = 2048;
+/** Activation attempts a device may sign, well below RESTORE_MARGIN. */
+const CREATE_LIMIT = 16;
 const RECOVERY_RESERVE = 256;
 // resetDevices deletes up to 15 keys; the reset is signed with a call gas limit
 // that covers that worst case, so filling slots first can not make it run out.
@@ -526,6 +528,9 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
   });
   // Same account again: keep its records, which still guard against paying twice.
   if (!before || !same(before, address)) await kvSet('activity', []);
+  // Sealed and stored: the plain phrase and the recovery tree's secret go now.
+  master.fill(0);
+  rec.tree.skSeed.fill(0);
   startHeartbeat();
   return {
     address,
@@ -902,7 +907,10 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
   if (!recovery && slot === 0) throw new Error('This device is not active yet');
   // Creating signs upward from leaf 0 and must never reach the window that a
   // restore of a never activated account draws from.
-  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= UNDEPLOYED_RESTORE_BASE) {
+  // Stay below a restore's margin too: someone can deploy the account around
+  // our recovery key while refusing our activations, and a restore elsewhere
+  // then starts at leaf 32.
+  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= CREATE_LIMIT) {
     throw new Error('Too many activation attempts on this device. Restore with your recovery phrase instead.');
   }
 

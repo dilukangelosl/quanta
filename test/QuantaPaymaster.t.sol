@@ -16,9 +16,11 @@ contract QuantaPaymasterTest is Test {
         _giveDevice(address(account));
     }
 
-    /// keys is mapping slot 0; word 0 of keys[1] is the root.
+    /// keys is mapping slot 0; keys[1]: word 0 is the root, word 2 packs nextLeaf and height.
     function _giveDevice(address a) internal {
-        vm.store(a, keccak256(abi.encode(uint256(1), uint256(0))), bytes32(uint256(1)));
+        bytes32 base = keccak256(abi.encode(uint256(1), uint256(0)));
+        vm.store(a, base, bytes32(uint256(1)));
+        vm.store(a, bytes32(uint256(base) + 2), bytes32(uint256(10) << 32));
     }
 
     function _reset() internal view returns (PackedUserOperation memory op) {
@@ -41,7 +43,22 @@ contract QuantaPaymasterTest is Test {
     function test_PaysForARecoveryReset() public {
         PackedUserOperation memory op = _reset();
         assertEq(_validate(op), 0);
-        assertTrue(paymaster.inFlight(address(account)));
+    }
+
+    function test_DeviceInTheLastSlotStaysUnderTheGasCap() public {
+        vm.store(address(account), keccak256(abi.encode(uint256(1), uint256(0))), bytes32(0));
+        // keys[15]: root (word 0) and height 10 in word 2, so remainingSignatures is non zero.
+        bytes32 base = keccak256(abi.encode(uint256(15), uint256(0)));
+        vm.store(address(account), base, bytes32(uint256(1)));
+        vm.store(address(account), bytes32(uint256(base) + 2), bytes32(uint256(10) << 32));
+        PackedUserOperation memory op = _reset();
+        vm.prank(ENTRY_POINT);
+        uint256 g = gasleft();
+        (, uint256 v) = paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
+        uint256 used = g - gasleft();
+        assertEq(v, 0);
+        emit log_named_uint("paymaster validation gas, device in slot 15", used);
+        assertLt(used, paymaster.MAX_PAYMASTER_VERIFICATION_GAS());
     }
 
     function test_RefusesAnythingElse() public {
@@ -82,6 +99,10 @@ contract QuantaPaymasterTest is Test {
         op = _reset();
         op.gasFees = bytes32(uint256(300 gwei));
         assertEq(_validate(op), 1, "max fee");
+
+        op = _reset();
+        op.accountGasLimits = bytes32((uint256(350_000) << 128) | 1);
+        assertEq(_validate(op), 1, "call gas too low to remove every device");
     }
 
     function test_RefusesAccountsWithoutDevices() public {
@@ -93,11 +114,16 @@ contract QuantaPaymasterTest is Test {
     }
 
     function test_OneResetPerBundle() public {
-        PackedUserOperation memory op = _reset();
-        assertEq(_validate(op), 0);
-        op = _reset();
-        op.nonce = 1;
-        assertEq(_validate(op), 1, "second reset in the same bundle");
+        // Both validations in one transaction, as handleOps does: a helper plays the EntryPoint.
+        BundleSim sim = new BundleSim();
+        QuantaPaymaster pm = new QuantaPaymaster(address(sim), address(account).codehash);
+        PackedUserOperation memory a = _reset();
+        a.callData = pm.resetCallData(address(account));
+        a.paymasterAndData = abi.encodePacked(address(pm), uint128(100_000), uint128(60_000));
+        PackedUserOperation memory b = a;
+        (uint256 first, uint256 second) = sim.validateTwice(pm, a, b);
+        assertEq(first, 0);
+        assertEq(second, 1, "second reset in the same bundle");
     }
 
     function test_OnePaidResetPerInterval() public {
@@ -107,7 +133,6 @@ contract QuantaPaymasterTest is Test {
         (bytes memory context,) = paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
         vm.prank(ENTRY_POINT);
         paymaster.postOp(0, context, 0, 0);
-        assertFalse(paymaster.inFlight(address(account)));
         op = _reset();
         assertEq(_validate(op), (uint256(1_000_000) + 30 days) << 208);
     }
@@ -118,5 +143,17 @@ contract QuantaPaymasterTest is Test {
         paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
         vm.expectRevert(QuantaPaymaster.NotEntryPoint.selector);
         paymaster.postOp(0, abi.encode(address(account)), 0, 0);
+    }
+}
+
+/// Calls the paymaster twice within one transaction, the way an EntryPoint
+/// validates every op of a bundle before executing any.
+contract BundleSim {
+    function validateTwice(QuantaPaymaster pm, PackedUserOperation calldata a, PackedUserOperation calldata b)
+        external
+        returns (uint256 first, uint256 second)
+    {
+        (, first) = pm.validatePaymasterUserOp(a, bytes32(0), 0);
+        (, second) = pm.validatePaymasterUserOp(b, bytes32(0), 0);
     }
 }

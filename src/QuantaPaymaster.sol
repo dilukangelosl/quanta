@@ -26,16 +26,17 @@ contract QuantaPaymaster {
 
     uint256 public constant MAX_VERIFICATION_GAS = 450_000;
     uint256 public constant MAX_CALL_GAS = 600_000;
+    /// Enough for resetDevices to remove all 15 devices from cold storage, so
+    /// every paid reset really removes them and can not be farmed empty.
+    uint256 public constant MIN_CALL_GAS = 300_000;
     uint256 public constant MAX_PRE_VERIFICATION_GAS = 160_000;
-    uint256 public constant MAX_PAYMASTER_VERIFICATION_GAS = 150_000;
+    uint256 public constant MAX_PAYMASTER_VERIFICATION_GAS = 250_000;
     uint256 public constant MIN_POST_OP_GAS = 50_000;
     uint256 public constant MAX_POST_OP_GAS = 100_000;
     uint256 public constant MAX_FEE_PER_GAS = 250 gwei;
 
     /// When each account last had a paid reset.
     mapping(address => uint256) public lastReset;
-    /// Set between validation and postOp, so one bundle can not hold two.
-    mapping(address => bool) public inFlight;
 
     error NotEntryPoint();
 
@@ -55,16 +56,25 @@ contract QuantaPaymaster {
     {
         if (msg.sender != entryPoint) revert NotEntryPoint();
         address account = userOp.sender;
+        // Set from validation until the end of the transaction, so one bundle
+        // can not hold two resets for an account. Transient: it can never get
+        // stuck, even if postOp is skipped.
+        bytes32 flag = keccak256(abi.encode("quanta.paymaster.inflight", account));
+        uint256 busy;
+        assembly ("memory-safe") {
+            busy := tload(flag)
+        }
         if (
-            userOp.initCode.length != 0 || account.codehash != accountCodeHash || inFlight[account]
-                || userOp.nonce >> 64 != 0 || userOp.signature.length < 32
-                || uint256(bytes32(userOp.signature[0:32])) != 0 || !_withinCaps(userOp)
+            userOp.initCode.length != 0 || account.codehash != accountCodeHash || busy != 0 || userOp.nonce >> 64 != 0
+                || userOp.signature.length < 32 || uint256(bytes32(userOp.signature[0:32])) != 0 || !_withinCaps(userOp)
                 || keccak256(userOp.callData) != keccak256(resetCallData(account))
                 || !_hasDevice(QuantaAccount(payable(account)))
         ) {
             return ("", 1);
         }
-        inFlight[account] = true;
+        assembly ("memory-safe") {
+            tstore(flag, 1)
+        }
         uint256 last = lastReset[account];
         if (last != 0) validationData = (last + RESET_INTERVAL) << 208; // validAfter
         context = abi.encode(account);
@@ -76,7 +86,6 @@ contract QuantaPaymaster {
         if (msg.sender != entryPoint) revert NotEntryPoint();
         address account = abi.decode(context, (address));
         lastReset[account] = block.timestamp;
-        inFlight[account] = false;
     }
 
     /// @notice The only call data this paymaster pays for.
@@ -94,17 +103,18 @@ contract QuantaPaymaster {
         uint256 maxFee = uint128(uint256(op.gasFees));
         uint256 pmVerificationGas = uint128(bytes16(op.paymasterAndData[20:36]));
         uint256 postOpGas = uint128(bytes16(op.paymasterAndData[36:52]));
-        return verificationGas <= MAX_VERIFICATION_GAS && callGas <= MAX_CALL_GAS
+        return verificationGas <= MAX_VERIFICATION_GAS && callGas >= MIN_CALL_GAS && callGas <= MAX_CALL_GAS
             && op.preVerificationGas <= MAX_PRE_VERIFICATION_GAS && priorityFee == 0 && maxFee <= MAX_FEE_PER_GAS
             && pmVerificationGas <= MAX_PAYMASTER_VERIFICATION_GAS && postOpGas >= MIN_POST_OP_GAS
             && postOpGas <= MAX_POST_OP_GAS;
     }
 
     /// @dev Fresh accounts with nothing to remove can not farm the paymaster.
+    ///      remainingSignatures reads one storage word for an empty slot, so
+    ///      scanning all 15 stays cheap even when only the last one is used.
     function _hasDevice(QuantaAccount account) private view returns (bool) {
         for (uint256 slot = 1; slot < 16; ++slot) {
-            (bytes32 root,,,,) = account.keys(slot);
-            if (root != bytes32(0)) return true;
+            if (account.remainingSignatures(slot) != 0) return true;
         }
         return false;
     }

@@ -51,6 +51,20 @@ Funds and permissions held by a `QuantaAccount`.
 
 **Paymasters and modules.** Anything you add that holds authority (session keys, guardians, plugins) must also be post quantum or it becomes the weakest link.
 
+### The browser wallet
+
+* The master secret is the 256 bit BIP39 entropy. At rest it is sealed with AES GCM under a key derived from the password with PBKDF2 SHA 256 at 600,000 iterations. It is only decrypted in memory while unlocked, and the wallet locks after 15 minutes idle.
+* Only public data is stored in the clear: key tree leaves, the address and the leaf counter.
+* Before computing a signature the wallet reserves the leaf in localStorage, inside a Web Lock shared by every tab, so two tabs can never sign with the same leaf. It also never signs below the account's on chain `nextLeaf`.
+* The account address and the user operation hash are computed locally. A malicious RPC or relayer can not get you to sign an operation other than the one you reviewed, or to fund an address that is not yours.
+* Production responses carry a strict Content Security Policy with no third party scripts and `frame-ancestors 'none'`.
+
+Browser specific risks: a malicious extension or an XSS bug in this origin can read the decrypted secret while the wallet is unlocked. Clearing site data deletes the vault, so the recovery phrase is the only real backup. Restoring the same phrase on two devices that both stay in use reintroduces the leaf reuse risk above, which is why the app warns before restoring.
+
+### The relayer
+
+The relayer holds an ECDSA key that only pays gas. It is refunded by the EntryPoint per operation. Worst cases are censorship, delay, or the relayer losing its float to griefing: an operation that passes simulation and then fails on chain costs the relayer the gas of a reverted `handleOps`. Relaying only Quanta accounts, whose validation depends only on their own storage, and simulating immediately before each send keeps that narrow.
+
 ## Out of scope
 
 * Side channels on the signing device.

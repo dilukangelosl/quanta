@@ -319,7 +319,12 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     }
     const key = op.sender.toLowerCase();
     const slot = op.nonce >> 64n;
-    if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
+    // The recovery key has its own lock, so a thief's device operations can
+    // not hold up a restore, and while a recovery operation is in flight the
+    // account's devices are refused.
+    const lock = slot === 0n ? `${key}:0` : key;
+    if (inFlight.has(lock)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
+    if (slot !== 0n && inFlight.has(`${key}:0`)) throw new RpcError('a recovery is in progress for this account', NOT_SENT);
 
     try {
       const deployed = await checkIsQuanta(op);
@@ -341,15 +346,19 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // the paymaster is short of this operation's prefund, in the same
       // transaction: draining the paymaster beforehand can not block it.
       let topUp = 0n;
+      const prefund = op.paymaster
+        ? (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + op.paymasterVerificationGasLimit! + op.paymasterPostOpGasLimit!) * op.maxFeePerGas
+        : 0n;
       if (op.paymaster) {
-        const prefund =
-          (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + op.paymasterVerificationGasLimit! + op.paymasterPostOpGasLimit!) * op.maxFeePerGas;
         const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
         if (deposit < prefund) topUp = prefund - deposit;
       }
-      const request = op.paymaster
-        ? ({ address: RESCUE as Address, abi: rescueAbi, functionName: 'depositAndHandle', args: [PAYMASTER as Address, [packed], wallet.account.address], value: topUp } as const)
-        : ({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [[packed], wallet.account.address] } as const);
+      const rescueRequest = (value: bigint) =>
+        ({ address: RESCUE as Address, abi: rescueAbi, functionName: 'depositAndHandle', args: [PAYMASTER as Address, [packed], wallet.account.address], value }) as const;
+      let request: ReturnType<typeof rescueRequest> | { address: Address; abi: typeof entryPoint07Abi; functionName: 'handleOps'; args: readonly [readonly unknown[], Address] } =
+        op.paymaster
+          ? rescueRequest(topUp)
+          : ({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [[packed], wallet.account.address] } as const);
       // The relayer pays the base fee at most twice over, whatever the op allows.
       const maxFeePerGas = op.maxFeePerGas > baseFeePerGas * 2n ? baseFeePerGas * 2n : op.maxFeePerGas;
 
@@ -377,31 +386,18 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       };
       await budget();
 
-      // The transaction is only valid while the state it was simulated against
-      // holds: the signing slot's counter (or the empty recovery slot before
-      // deployment), the account's nonce in this lane and its EntryPoint
-      // deposit. If anything lands first that changes them, the sequencer drops
-      // ours without charging gas.
-      // The whole signing key (root, seed, counter word) or, before
-      // deployment, the empty recovery slot; the lane's nonce; the deposit that
-      // pays: the paymaster's for a paid reset, the account's otherwise.
-      const accountSlots = deployed ? [keyWord(slot, 0n), keyWord(slot, 1n), keyWord(slot, 2n)] : [keyWord(0n, 0n)];
       const payer = op.paymaster ? (PAYMASTER as Address) : op.sender;
-      // Lock before reading what the condition pins: once quanta_busy can see
-      // the lock, a change someone lands in reply is already in the pinned
-      // values, so it can not break the send.
-      if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
-      inFlight.add(key);
-      const pinned: Record<Hex, Hex> = {};
-      try {
+      // What the transaction stays valid for: the whole signing key (root,
+      // seed, counter word) or, before deployment, the empty recovery slot; the
+      // lane's nonce; the deposit that pays; and for a paid reset every device
+      // slot, which the paymaster checks. If anything lands first that changes
+      // them, the sequencer drops ours without charging gas.
+      const accountSlots = deployed ? [keyWord(slot, 0n), keyWord(slot, 1n), keyWord(slot, 2n)] : [keyWord(0n, 0n)];
+      if (op.paymaster) for (let i = 1n; i < 16n; i++) accountSlots.push(keyWord(i, 0n), keyWord(i, 2n));
+      const pinNow = async () => {
+        const pinned: Record<Hex, Hex> = {};
         for (const w of accountSlots) pinned[w] = await word(op.sender, w);
-      } catch (e) {
-        inFlight.delete(key);
-        throw e;
-      }
-      let condition;
-      try {
-        condition = {
+        return {
           knownAccounts: {
             [op.sender]: pinned,
             [entryPoint07Address]: {
@@ -410,10 +406,12 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             },
           },
         };
-      } catch (e) {
-        inFlight.delete(key);
-        throw e;
-      }
+      };
+      // Lock before reading what the condition pins: once quanta_busy can see
+      // the lock, a change someone lands in reply is already in the pinned
+      // values, so it can not break the send.
+      if (inFlight.has(lock)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
+      inFlight.add(lock);
       const gasFloor =
         op.verificationGasLimit + (op.callGasLimit * 64n) / 63n + (op.paymasterVerificationGasLimit ?? 0n) + (op.paymasterPostOpGasLimit ?? 0n) + TX_OVERHEAD;
 
@@ -421,47 +419,60 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       let charged: bigint | undefined;
       try {
         await serial(async () => {
-          const data = encodeFunctionData(request as never);
-          let prepared;
-          try {
-            // Estimates gas again inside the queue, which catches state that
-            // changed since the simulation before anything is signed.
-            prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, value: topUp, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
-          } catch {
-            throw new RpcError('account state changed, try again', -32500);
-          }
-          if (prepared.gas < gasFloor) prepared.gas = gasFloor;
-          const spent = await budget();
-          const raw = await wallet.signTransaction(prepared as never);
-          txHash = keccak256(raw);
-          try {
-            await sender.request({ method: 'eth_sendRawTransactionConditional', params: [raw, condition] } as never);
-          } catch (e) {
-            console.error(short(e));
-            // A rejected condition is a definite no; anything else might still
-            // have been accepted, so say so rather than inviting a retry.
-            const code = (e as { code?: number; cause?: { code?: number } }).code ?? (e as { cause?: { code?: number } }).cause?.code;
-            const text = String((e as Error).message);
-            // Definite rejections: the transaction can not be in the pool.
-            if (code === -32003 || /condition not met|nonce too low|insufficient funds|max fee per gas less than block base fee|intrinsic gas too low/i.test(text)) {
+          // Someone can break the condition by landing a change (a 1 wei
+          // deposit, say). The signed operation does not depend on any of it,
+          // so pin afresh and send the same operation again, a few times.
+          for (let attempt = 0; ; attempt++) {
+            const condition = await pinNow();
+            if (op.paymaster) {
+              const deposit = BigInt(condition.knownAccounts[entryPoint07Address][depositWord(payer)]);
+              topUp = deposit < prefund ? prefund - deposit : 0n;
+              request = rescueRequest(topUp);
+            }
+            const data = encodeFunctionData(request as never);
+            let prepared;
+            try {
+              // Estimates gas again inside the queue, which catches state that
+              // changed since the simulation before anything is signed.
+              prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, value: topUp, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
+            } catch {
               throw new RpcError('account state changed, try again', -32500);
             }
-            // Might have been accepted: charge the budget as if it was.
+            if (prepared.gas < gasFloor) prepared.gas = gasFloor;
+            const spent = await budget();
+            const raw = await wallet.signTransaction(prepared as never);
+            txHash = keccak256(raw);
+            try {
+              await sender.request({ method: 'eth_sendRawTransactionConditional', params: [raw, condition] } as never);
+            } catch (e) {
+              console.error(short(e));
+              // A rejected condition is a definite no; anything else might still
+              // have been accepted, so say so rather than inviting a retry.
+              const code = (e as { code?: number; cause?: { code?: number } }).code ?? (e as { cause?: { code?: number } }).cause?.code;
+              const text = String((e as Error).message);
+              if ((code === -32003 || /condition not met/i.test(text)) && attempt < 2) continue;
+              // Definite rejections: the transaction can not be in the pool.
+              if (code === -32003 || /condition not met|nonce too low|insufficient funds|max fee per gas less than block base fee|intrinsic gas too low/i.test(text)) {
+                throw new RpcError('account state changed, try again', -32500);
+              }
+              // Might have been accepted: charge the budget as if it was.
+              if (spent !== undefined) charged = await chargeTopUp(spent);
+              throw new RpcError('submitted, outcome not yet known', -32001);
+            }
             if (spent !== undefined) charged = await chargeTopUp(spent);
-            throw new RpcError('submitted, outcome not yet known', -32001);
+            return;
           }
-          if (spent !== undefined) charged = await chargeTopUp(spent);
         });
       } catch (e) {
         if (!(e instanceof RpcError) || e.code !== -32001 || !txHash) {
-          inFlight.delete(key);
+          inFlight.delete(lock);
           throw e;
         }
         // Unclear: keep the account locked until the transaction settles or times out.
         publicClient
           .waitForTransactionReceipt({ hash: txHash, timeout: 120_000 })
           .catch(() => {})
-          .finally(() => inFlight.delete(key));
+          .finally(() => inFlight.delete(lock));
         throw e;
       }
 
@@ -489,7 +500,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           }
         })
         .catch(() => {})
-        .finally(() => inFlight.delete(key));
+        .finally(() => inFlight.delete(lock));
       return hash;
     } catch (e) {
       if (e instanceof RpcError) throw e;
@@ -577,7 +588,8 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           // Lets a wallet wait for this account's previous operation to settle
           // before it signs the next one, instead of having a signature refused.
           if (typeof p[0] !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(p[0])) throw new RpcError('bad address');
-          result = inFlight.has(p[0].toLowerCase());
+          // Optional second parameter: the nonce lane (0 is the recovery key's lock).
+          result = inFlight.has(p[1] === 0 ? `${p[0].toLowerCase()}:0` : p[0].toLowerCase());
           break;
         case 'eth_getUserOperationReceipt':
           result = await receipt(p[0]);

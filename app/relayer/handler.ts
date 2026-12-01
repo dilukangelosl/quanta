@@ -2,7 +2,8 @@
 //
 // No public bundler serves ApeChain yet, so the wallet ships its own. It speaks
 // the standard bundler JSON RPC subset that viem uses, which means swapping in
-// a third party bundler later is just a URL change.
+// a third party bundler later is mostly a URL change (also add it to the CSP
+// connect-src in vercel.json).
 //
 // Trust model: the relayer fronts gas for handleOps and the EntryPoint refunds
 // it from the account. It can delay or drop operations but can never move user

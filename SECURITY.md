@@ -41,6 +41,8 @@ Funds and permissions held by a `QuantaAccount`.
 * `Signer` advances and persists the counter before it returns a signature.
 * Never run two signers on the same tree from separate state, for example two devices restored from the same backup.
 * After restoring from backup, start at `account.nextLeaf()` plus a generous margin, or better, rotate to a fresh epoch as the first action.
+* Never reuse an epoch, even with a different tree height: the one time keys depend on master, epoch and leaf only, and `usedRoots` can not see that two different roots share them.
+* Use one master on one chain. The same key deployed under another salt or on another chain has its own `nextLeaf`, and a signer that tracks only one of them will reuse leaves on the other.
 * Never restore a VM snapshot or disk image of a signing device.
 
 **Collision on the message digest.** The Winternitz digest is 256 bits, so generic quantum collision search costs about 2^85. This matches SPHINCS+ level 1 style parameters and is not a practical concern, but it is the weakest number in the design.
@@ -55,15 +57,19 @@ Funds and permissions held by a `QuantaAccount`.
 
 * The master secret is the 256 bit BIP39 entropy. At rest it is sealed with AES GCM under a key derived from the password with PBKDF2 SHA 256 at 600,000 iterations. It is only decrypted in memory while unlocked, and the wallet locks after 15 minutes idle.
 * Only public data is stored in the clear: key tree leaves, the address and the leaf counter.
-* Before computing a signature the wallet reserves the leaf in localStorage, inside a Web Lock shared by every tab, so two tabs can never sign with the same leaf. It also never signs below the account's on chain `nextLeaf`.
-* The account address and the user operation hash are computed locally. A malicious RPC or relayer can not get you to sign an operation other than the one you reviewed, or to fund an address that is not yours.
+* Leaf counters live in IndexedDB, keyed by account and epoch. Every write is `max(stored, new)`, happens inside a Web Lock shared by every tab, and is committed with strict durability before the signature is computed. Counters survive a restore in the same browser, so restore, rotation in another tab, or an RPC that lies about the account's key can skip leaves but never hand one out twice. The wallet also never signs below the account's on chain `nextLeaf`.
+* Rotation always moves to an epoch this browser has never used. The last 4 leaves of every tree are held back for rotation, so ordinary sends can not exhaust a tree and lock the funds.
+* The vault ciphertext is bound (AES GCM associated data) to the account address and the epoch 0 key, and the address is recomputed on unlock. Tampering with stored data can not swap the deposit address.
+* The account address, the user operation hash and the receipt are computed or checked locally. The receipt comes from the EntryPoint event on chain, not from the relayer.
+* Gas limits suggested by the relayer are capped before signing, and the review screen shows the most the network fee can be. A malicious relayer can not inflate fees beyond those caps. Within them it can still waste some of your APE, so prefer a relayer you trust.
+* Operations use one sequential nonce. Two operations can never both land, so a retry after an unclear failure replaces the first one instead of paying twice.
 * Production responses carry a strict Content Security Policy with no third party scripts and `frame-ancestors 'none'`.
 
 Browser specific risks: a malicious extension or an XSS bug in this origin can read the decrypted secret while the wallet is unlocked. Clearing site data deletes the vault, so the recovery phrase is the only real backup. Restoring the same phrase on two devices that both stay in use reintroduces the leaf reuse risk above, which is why the app warns before restoring.
 
 ### The relayer
 
-The relayer holds an ECDSA key that only pays gas. It is refunded by the EntryPoint per operation. Worst cases are censorship, delay, or the relayer losing its float to griefing: an operation that passes simulation and then fails on chain costs the relayer the gas of a reverted `handleOps`. Relaying only Quanta accounts, whose validation depends only on their own storage, and simulating immediately before each send keeps that narrow.
+The relayer should hold a dedicated ECDSA key with a small float, never a key that holds anything else. That key only pays gas. It is refunded by the EntryPoint per operation. Worst cases are censorship, delay, or the relayer losing its float to griefing: an operation that passes simulation and then fails on chain costs the relayer the gas of a reverted `handleOps`. Relaying only Quanta accounts, whose validation depends only on their own storage, and simulating immediately before each send keeps that narrow. The pending lock is per process, so a serverless deployment with many instances should add a shared lock and rate limiting before it carries real traffic.
 
 ## Out of scope
 

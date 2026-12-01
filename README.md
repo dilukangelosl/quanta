@@ -64,6 +64,7 @@ validateUserOp   = recompute root, check i >= nextLeaf, set nextLeaf = i + 1
 * **One time keys are enforced on chain.** The account stores `nextLeaf` and rejects any leaf at or below the last accepted one. Skipping leaves is allowed, reusing them is not.
 * **Signers persist before they sign.** The SDK `Signer` writes the next leaf counter to durable storage before it releases a signature. A crash can waste a leaf, never reuse one.
 * **Rotation without rollback.** `rotateKey` installs a fresh tree through a signed user operation. Every root the account has used is remembered, so an old tree can never come back.
+* **Never reuse an epoch.** One time keys are derived from the master secret, the epoch and the leaf index only. Two trees with the same epoch but different heights have different roots, so the contract accepts both, yet they share every one time key. Always rotate to an epoch you have never used, with the same master on one chain. The wallet enforces this; if you drive the SDK yourself, you have to.
 * **Tweaked hashing.** Every keccak call includes the public seed and its exact position (leaf, chain, step, tree level), which blocks multi target attacks.
 * **Small surface.** No proxy, no upgrade path, no modules, no ERC 1271. The code you audit is the code that runs.
 

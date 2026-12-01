@@ -1056,7 +1056,7 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
             const [chainRoot, chainSeed, chainNext] = a;
             if (!same(chainSeed, seed)) {
               // Rotated to one of our own next keys: this restore already finished.
-              if (setup.restore && setup.next.some((x) => same(x, chainSeed))) throw new WalletError('Your restore already finished. Reload to continue.');
+              if (setup.restore && setup.next.some((x) => same(x, chainSeed))) throw new WalletError('A restore of this wallet already finished. Reload to continue.');
               throw new WalletError('Another restore of this wallet finished first. Restore again.');
             }
             if (!same(chainRoot, bytesToHex(t.root))) throw tampered();
@@ -1120,7 +1120,7 @@ function record(a: Activity) {
         // A landed record is final: a write built from an older read never
         // downgrades it; a refusal arriving late only raises the warning.
         next = a.status === 'refused' ? { ...cur, surprise: cur.surprise || (cur.status === 'success' && !cur.shown) } : cur;
-      } else if (a.status === 'success' && told) {
+      } else if (a.status === 'success' && told && !a.shown) {
         next = { ...a, surprise: true };
       }
       // The warning is sticky: only the explicit "shown" step clears it.
@@ -1174,7 +1174,8 @@ async function findOp(hash: Hex, fromBlock: bigint) {
   const confirmed = parseEventLogs({ abi: entryPoint07Abi, eventName: 'UserOperationEvent', logs: receipt.logs }).find(
     (l) => same(l.args.userOpHash, hash) && same(l.address, entryPoint07Address),
   );
-  if (!confirmed) throw new WalletError('providers disagree about this operation');
+  // Both must agree on the outcome: neither alone can make a landed payment look failed.
+  if (!confirmed || confirmed.args.success !== log.args.success) throw new WalletError('providers disagree about this operation');
   return { success: confirmed.args.success === true, txHash: log.transactionHash };
 }
 
@@ -1341,7 +1342,13 @@ function markTold(userOpHash: Hex) {
   return withSigner(async () => {
     const list = await activity();
     const x = list.find((y) => y.userOpHash === userOpHash);
-    if (x && (x.status === 'pending' || x.status === 'unknown')) (x.told = true), await kvSet('activity', list);
+    if (!x) return;
+    if (x.status === 'pending' || x.status === 'unknown') x.told = true;
+    // Already settled as landed before the error reached us: the user was just
+    // told it may not have gone through, so warn before the next signature.
+    else if (x.status === 'success' && !x.shown) x.surprise = true;
+    else return;
+    await kvSet('activity', list);
   });
 }
 
@@ -1557,6 +1564,12 @@ async function finishSetupWith(session: Session, send?: Sender): Promise<Session
   const setup = session.setup!;
   const k = pub(session.tree);
   if (setup.restore) {
+    // Slot 0 already rotated to one of this phrase's next keys, as both
+    // providers agree: a restore finished. Never reset (or ask for APE) again.
+    if (await deployedAgreed(session.address)) {
+      const seeds = await Promise.all([readKey(session.address, 0), readKey(session.address, 0, crossCheck)]);
+      if (seeds.every(([, seed]) => setup.next.some((x) => same(x, seed)))) throw new WalletError('A restore of this wallet already finished. Reload to continue.');
+    }
     // A device either provider reports counts: a lying RPC must not be able to
     // hide a thief's device and make us skip the reset.
     if ((await devicesAgreed(session.address)).length > 0) {

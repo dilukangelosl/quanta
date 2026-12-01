@@ -50,6 +50,13 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       if (typeof id !== 'string') continue;
       const e = await store.get<Entry>(`pair:${id}`);
       if (e && !expired(e)) out.push(id);
+      else if (e) {
+        // Expired: retire it now so the global count drops with the quota,
+        // not only at the next sweep (which rebuilds the exact count anyway).
+        await store.put(`used:${id}`, e.at);
+        await store.delete(`pair:${id}`);
+        await store.put('meta:count', Math.max(0, (await count()) - 1));
+      }
     }
     return out;
   };
@@ -120,12 +127,14 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       if ((await store.get(`pair:${b.id}`)) || (await store.get(`used:${b.id}`))) return json(409, { error: 'id taken' });
       // Keep the sweep scheduled even when full, so counts always come back down.
       await schedule(Date.now() + TTL_MS);
-      const n = await count();
-      if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
+      // Quota first: it retires this client's expired links, which also
+      // lowers the global count checked below.
       const mine = await fresh(await store.get(`client:${client}`));
       const block = net48(client);
       const mine48 = block ? await fresh(await store.get(`client:${block}`)) : [];
       if (mine.length >= MAX_PER_CLIENT || mine48.length >= MAX_PER_48) return json(429, { error: 'too many pending links, wait a few minutes' });
+      const n = await count();
+      if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
       await store.put(`pair:${b.id}`, { key, mac: b.mac.toLowerCase(), at: Date.now(), offers: [], client } satisfies Entry);
       await store.put(`client:${client}`, [...mine, b.id]);
       if (block) await store.put(`client:${block}`, [...mine48, b.id]);

@@ -1,6 +1,6 @@
 // Off chain half of src/XMSS.sol. Any change here must keep test/vectors green.
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 
 export const LEN1 = 64;
 export const LEN2 = 3;
@@ -30,13 +30,16 @@ export interface PublicKey {
 }
 
 /**
- * Everything a key tree is derived from besides the master secret. Chain id
- * and height are part of the derivation, so trees for different chains or
- * heights never share a one time key. Reusing a whole KeyId reuses the keys:
- * never rotate to an epoch you have used before.
+ * Everything a key tree is derived from besides the secret. Chain id, the
+ * account factory and height are part of the derivation, so trees for another
+ * chain, another deployment or another height never share a one time key.
+ * Reusing a whole KeyId reuses the keys: never rotate to an epoch you have
+ * used before.
  */
 export interface KeyId {
   chainId: number;
+  /** Address of the QuantaFactory the account comes from, 0x prefixed. */
+  factory: string;
   epoch: number;
   height: number;
 }
@@ -75,15 +78,16 @@ function leafPublic(skSeed: Uint8Array, pkSeed: Uint8Array, leaf: number) {
 const node = (pkSeed: Uint8Array, level: number, index: number, l: Uint8Array, r: Uint8Array) =>
   H(pkSeed, u8(DOMAIN_NODE), u8(level), u32(index), l, r);
 
-function seeds(master: Uint8Array, { chainId, epoch, height }: KeyId) {
+function seeds(master: Uint8Array, { chainId, factory, epoch, height }: KeyId) {
   if (master.length !== 32) throw new Error('master secret must be 32 bytes');
   if (!Number.isSafeInteger(chainId) || chainId < 1) throw new Error('chainId out of range');
+  if (!/^0x[0-9a-fA-F]{40}$/.test(factory)) throw new Error('factory must be an address');
   if (!Number.isInteger(height) || height < 1 || height > MAX_HEIGHT) throw new Error('height out of range');
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new Error('epoch out of range');
-  const id = concatBytes(u64(chainId), u8(height), u32(epoch));
+  const id = concatBytes(u64(chainId), hexToBytes(factory.slice(2)), u8(height), u32(epoch));
   return {
-    skSeed: H(utf8ToBytes('quanta.v2.sk'), id, master),
-    pkSeed: H(utf8ToBytes('quanta.v2.pk'), id, master),
+    skSeed: H(utf8ToBytes('quanta.v4.sk'), id, master),
+    pkSeed: H(utf8ToBytes('quanta.v4.pk'), id, master),
   };
 }
 
@@ -109,6 +113,21 @@ function buildTree(skSeed: Uint8Array, pkSeed: Uint8Array, height: number, leave
  * Cost is 2**height * 67 * 15 hashes: about 5s at height 10 in JS. For larger
  * trees use the native quanta-keygen binary and {@link loadKeyTree}.
  */
+/**
+ * Public leaves [from, to) of a key tree, 32 bytes each. Lets callers split
+ * key generation across workers or cores and assemble with {@link loadKeyTree}.
+ */
+export function deriveLeaves(master: Uint8Array, id: KeyId, from: number, to: number): Uint8Array {
+  const { skSeed, pkSeed } = seeds(master, id);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > 1 << id.height || from > to) {
+    throw new Error('leaf range out of bounds');
+  }
+  const out = new Uint8Array((to - from) * 32);
+  for (let i = from; i < to; i++) out.set(leafPublic(skSeed, pkSeed, i), (i - from) * 32);
+  skSeed.fill(0);
+  return out;
+}
+
 export function deriveKeyTree(master: Uint8Array, id: KeyId): KeyTree {
   const { skSeed, pkSeed } = seeds(master, id);
   const { height } = id;
@@ -118,10 +137,12 @@ export function deriveKeyTree(master: Uint8Array, id: KeyId): KeyTree {
 }
 
 /**
- * Build a key tree from leaves computed by native/quanta-keygen.
- * The leaf file is not trusted blindly: the first, last and `spotChecks`
- * random leaves are recomputed here and must match, which catches a wrong
- * master or KeyId and any divergence in the native implementation.
+ * Build a key tree from leaves computed elsewhere (native/quanta-keygen or a
+ * worker). The first, last and `spotChecks` random leaves are recomputed and
+ * must match, which catches a wrong secret or KeyId and any divergence in the
+ * other implementation. It does NOT catch a deliberately substituted leaf:
+ * only load leaf files produced by code you trust, or pass
+ * `spotChecks = Infinity` to recompute every leaf.
  */
 export function loadKeyTree(master: Uint8Array, id: KeyId, leafBytes: Uint8Array, spotChecks = 16): KeyTree {
   const { skSeed, pkSeed } = seeds(master, id);
@@ -131,9 +152,14 @@ export function loadKeyTree(master: Uint8Array, id: KeyId, leafBytes: Uint8Array
   const leaves: Uint8Array[] = [];
   for (let i = 0; i < count; i++) leaves.push(leafBytes.slice(i * 32, i * 32 + 32));
 
-  const picks = new Uint32Array(spotChecks);
-  crypto.getRandomValues(picks);
-  for (const i of [0, count - 1, ...Array.from(picks, (x) => x % count)]) {
+  let checks: number[];
+  if (spotChecks >= count) checks = Array.from({ length: count }, (_, i) => i);
+  else {
+    const picks = new Uint32Array(spotChecks);
+    crypto.getRandomValues(picks);
+    checks = [0, count - 1, ...Array.from(picks, (x) => x % count)];
+  }
+  for (const i of checks) {
     if (!equal(leafPublic(skSeed, pkSeed, i), leaves[i])) throw new Error(`leaf ${i} does not match this master secret`);
   }
   return buildTree(skSeed, pkSeed, height, leaves);
@@ -214,6 +240,7 @@ export class Signer {
   #tree: KeyTree;
   #next: number;
   #persist: (nextLeaf: number) => Promise<void>;
+  #queue: Promise<unknown> = Promise.resolve();
 
   /**
    * @param nextLeaf the first unused leaf. After restoring from backup, read
@@ -231,11 +258,16 @@ export class Signer {
     return (1 << this.#tree.height) - this.#next;
   }
 
-  async sign(message: Uint8Array, slot: number): Promise<Uint8Array> {
-    const leaf = this.#next;
-    if (leaf >= 1 << this.#tree.height) throw new Error('key tree exhausted, rotate the key');
-    this.#next = leaf + 1;
-    await this.#persist(this.#next);
-    return encodeSignature(signWithLeaf(this.#tree, leaf, message), slot);
+  /** Calls are serialised, so counter writes reach `persist` strictly in order. */
+  sign(message: Uint8Array, slot: number): Promise<Uint8Array> {
+    const run = this.#queue.then(async () => {
+      const leaf = this.#next;
+      if (leaf >= 1 << this.#tree.height) throw new Error('key tree exhausted, rotate the key');
+      this.#next = leaf + 1;
+      await this.#persist(this.#next);
+      return encodeSignature(signWithLeaf(this.#tree, leaf, message), slot);
+    });
+    this.#queue = run.catch(() => {});
+    return run;
   }
 }

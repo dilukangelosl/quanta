@@ -1,8 +1,9 @@
 //! Native key tree derivation for Quanta. Byte for byte identical to
 //! sdk/src/xmss.ts and verified on chain by src/XMSS.sol.
 //!
-//! Only public data (leaves and root) leaves this crate. Secret seeds and
-//! intermediate chain values are wiped when they go out of scope.
+//! Only public data (leaves and root) leaves this crate. The secret seed is
+//! wiped on drop and the chain scratch buffer after each leaf. Keccak hasher
+//! state is not wiped; this is a short lived offline tool.
 
 use rayon::prelude::*;
 use sha3::{Digest, Keccak256};
@@ -34,16 +35,23 @@ pub struct Seeds {
 }
 
 impl Seeds {
-    /// Chain id and height are part of the derivation, so key sets for
-    /// different chains or heights never share a one time key.
-    pub fn derive(master: &Hash, chain_id: u64, epoch: u32, height: u8) -> Self {
-        let mut id = [0u8; 13];
+    /// Chain id, factory and height are part of the derivation, so key sets
+    /// for another chain, deployment or height never share a one time key.
+    pub fn derive(
+        master: &Hash,
+        chain_id: u64,
+        factory: &[u8; 20],
+        epoch: u32,
+        height: u8,
+    ) -> Self {
+        let mut id = [0u8; 33];
         id[..8].copy_from_slice(&chain_id.to_be_bytes());
-        id[8] = height;
-        id[9..].copy_from_slice(&epoch.to_be_bytes());
+        id[8..28].copy_from_slice(factory);
+        id[28] = height;
+        id[29..].copy_from_slice(&epoch.to_be_bytes());
         Seeds {
-            sk: keccak(&[b"quanta.v2.sk", &id, master]),
-            pk: keccak(&[b"quanta.v2.pk", &id, master]),
+            sk: keccak(&[b"quanta.v4.sk", &id, master]),
+            pk: keccak(&[b"quanta.v4.pk", &id, master]),
         }
     }
 
@@ -129,7 +137,12 @@ mod tests {
     fn matches_sdk_vectors() {
         let json = std::fs::read_to_string("../test/vectors/xmss.json").unwrap();
         let master = keccak(&[b"quanta test vector recovery, never use for funds"]);
-        let seeds = Seeds::derive(&master, 33139, 0, 4);
+        let start = json.find("\"factory\": \"0x").unwrap() + 14;
+        let mut factory = [0u8; 20];
+        for i in 0..20 {
+            factory[i] = u8::from_str_radix(&json[start + 2 * i..start + 2 * i + 2], 16).unwrap();
+        }
+        let seeds = Seeds::derive(&master, 33139, &factory, 0, 4);
         assert_eq!(seeds.pk, field(&json, "pkSeed"));
         assert_eq!(root(&seeds.pk, &seeds.leaves(4)), field(&json, "root"));
     }

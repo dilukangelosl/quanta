@@ -26,7 +26,8 @@ export default function App() {
   useEffect(() => {
     W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
     W.persistStorage().then(setPersistent);
-    const closed = () => void W.markClosed();
+    // Into the back/forward cache: lock, even mid unlock when no session exists yet.
+    const closed = (e: PageTransitionEvent) => void (e.persisted ? W.lock() : W.markClosed());
     // Back from the back/forward cache with a session still open: beat again.
     const shown = (e: PageTransitionEvent) => e.persisted && W.startHeartbeat();
     window.addEventListener('pagehide', closed);
@@ -35,6 +36,7 @@ export default function App() {
   }, []);
 
   const enter = useCallback(async (s: W.Session) => {
+    const gen = W.lockCount();
     try {
       const r = await W.sync(s);
       s = r.session;
@@ -43,12 +45,14 @@ export default function App() {
     } catch (e) {
       setSyncError(message(e));
     }
+    // Locked while unlocking or syncing: wipe what came back instead of showing it.
+    if (W.lockCount() !== gen) return W.lock(s);
     setSession(s);
     setView('home');
   }, []);
 
   const lock = useCallback(() => {
-    setSession((s) => (s && W.lock(s), null));
+    setSession((s) => (W.lock(s), null));
     setView('unlock');
   }, []);
 
@@ -543,7 +547,10 @@ function Unlock({ onDone, go }: { onDone: (s: W.Session) => void; go: (v: View) 
     setBusy(true);
     setError('');
     try {
-      onDone(await W.unlock(pw));
+      const gen = W.lockCount();
+      const s = await W.unlock(pw);
+      if (W.lockCount() !== gen) return (W.lock(s), setBusy(false));
+      onDone(s);
     } catch (err) {
       setError(message(err));
       setBusy(false);

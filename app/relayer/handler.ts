@@ -472,6 +472,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
 
       let txHash: Hex | undefined;
       let charged: bigint | undefined;
+      let sent = false;
       try {
         await serial(async () => {
           // Someone can break the condition by landing a change (a 1 wei
@@ -507,7 +508,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               if (
                 code === -32003 ||
                 (status !== undefined && status >= 400 && status < 500 && status !== 408) ||
-                /condition not met|nonce too low|max fee per gas less than block base fee|intrinsic gas too low|exceeds the configured cap|tx fee/i.test(text)
+                /condition not met|max fee per gas less than block base fee|intrinsic gas too low|exceeds the configured cap|tx fee/i.test(text)
               ) {
                 throw new RpcError('account state changed, try again', -32500);
               }
@@ -515,11 +516,17 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               if (spent !== undefined) charged = await chargeTopUp();
               throw new RpcError('submitted, outcome not yet known', -32001);
             }
+            sent = true;
             if (spent !== undefined) charged = await chargeTopUp();
             return;
           }
         });
       } catch (e) {
+        if (sent && !(e instanceof RpcError)) {
+          // Broadcast, then a storage error: still settle it, and say it may have been sent.
+          settle(120_000);
+          throw new RpcError('submitted, outcome not yet known', -32001);
+        }
         if (!(e instanceof RpcError) || e.code !== -32001 || !txHash) {
           inFlight.delete(lock);
           throw e;

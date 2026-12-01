@@ -64,6 +64,8 @@ const RESTORE_MARGIN = 32;
 // and the last RECOVERY_RESERVE leaves are kept so a restore that has removed
 // every device can always finish rotating the recovery key.
 const RESTORE_WINDOW = 1024;
+/** Restores of never activated accounts start here; creating never signs this high. */
+const UNDEPLOYED_RESTORE_BASE = 2048;
 const RECOVERY_RESERVE = 256;
 // resetDevices deletes up to 15 keys; the reset is signed with a call gas limit
 // that covers that worst case, so filling slots first can not make it run out.
@@ -490,7 +492,10 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
       next = nextLeaf;
     }
     chainNext = next;
-    const lo = next + RESTORE_MARGIN;
+    // A never activated account has no chain counter to start from, and a
+    // device that created it signs from leaf 0 upward: take a window of the
+    // tree that creating never reaches.
+    const lo = exists ? next + RESTORE_MARGIN : UNDEPLOYED_RESTORE_BASE;
     // The reserve keeps leaves for a restore that has removed every device; a
     // restore that starts with none left may use it.
     const noDevices = next > 0 && (await devicesAgreed(address)).length === 0;
@@ -895,6 +900,11 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
   const slot = recovery ? 0 : session.slot;
   const seed = bytesToHex(t.pkSeed);
   if (!recovery && slot === 0) throw new Error('This device is not active yet');
+  // Creating signs upward from leaf 0 and must never reach the window that a
+  // restore of a never activated account draws from.
+  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= UNDEPLOYED_RESTORE_BASE) {
+    throw new Error('Too many activation attempts on this device. Restore with your recovery phrase instead.');
+  }
 
   return toSmartAccount({
     client: publicClient,
@@ -1036,7 +1046,7 @@ function friendly(e: unknown): Error {
   if (/used up for today/.test(text)) return new Error('The free recovery reset is busy today. Try again later; do not send APE to this account while a lost device is still on it.');
   if (/recent recovery reset/.test(text)) return new Error('A recovery reset failed recently. Try again in an hour.');
   // Never show text from the relayer or an RPC: it could be crafted to mislead.
-  return new Error('The network could not take this transaction. Try again in a few minutes.');
+  return new Error('The network could not take this transaction. Try again in a few minutes, from this device: check Activity before sending it from another one.');
 }
 
 /** A relayer answer that proves the operation was not broadcast. */
@@ -1202,6 +1212,7 @@ async function agreedNonce(sender: Address, primary: bigint) {
   const other = await crossCheck
     .readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [sender, primary >> 64n] })
     .catch(() => undefined);
+  if (other === undefined) throw new Error('Could not reach the second network provider. Try again shortly.');
   if (other !== primary) throw new Error('The two network providers disagree about this account. Try again shortly.');
   return primary;
 }
@@ -1338,13 +1349,20 @@ async function finishSetupWith(session: Session): Promise<Session> {
       try {
         await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS, true), { kind: 'setup' });
       } catch (e) {
-        // The paymaster refused (used this month, out of funds, fees too high):
-        // pay for the reset from the account instead.
-        // Only a refusal the paymaster will repeat (used this month, fees too
-        // high, no device it counts, used up for today) moves to the self paid
-        // reset; a passing refusal is retried as it is.
-        if (!(e as Error).message.startsWith('PAYMASTER')) throw e;
-        await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
+        const text = (e as Error).message;
+        // Used this month, as both providers agree: pay from the account.
+        if (text.startsWith('PAYMASTER')) {
+          await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
+        } else if (/busy today|refused just now|fees are too high/.test(text)) {
+          // Free reset unavailable for now. If the account already holds the
+          // fee, use it; never ask for more while a lost device may sweep it.
+          try {
+            await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
+          } catch (e2) {
+            if (/Not enough APE/.test((e2 as Error).message)) throw e;
+            throw e2;
+          }
+        } else throw e;
       }
     }
     // New key material goes out only once both providers show no device left.

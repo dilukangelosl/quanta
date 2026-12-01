@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Quanta Wallet",
   "description": "Post quantum smart wallet for ApeChain. Hash based keys, no ECDSA.",
-  "version": "0.5.13",
+  "version": "0.5.15",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3yWsfZDKGUEpDUMAsh/j/Xq8u/m+7Ven9DbhSN4fjvYF8DmAFUF3hULR6U3aBFrvMSFWEHWH0ip9FP87EVoNw9ZdX6mWGHdAc1VmL7hdfi5kupvrlLSoq/WwcaeqU8y2Kb87Cm0+9tsz/QJLRC7ZpTuOoifnwoxQMALxcG5Vz3H0bYmObyDCR5c4b1dttP+c07Pc+kN0VwqAXy7yHLovgcOsonxhWN2+nbHz5GecQnL58Lv6B/yxRy1iozc5CGNEoh8bontdGlM5iyocFVc1ylKWeyLjkWfnkjh2z/EIQ4+BriqZDjWGqXowaP6YajzbpS1pm/3oTFVyE73gxvOt7QIDAQAB",
   "icons": {
     "16": "icon-16.png",

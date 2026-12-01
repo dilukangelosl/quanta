@@ -23,6 +23,7 @@ import {
   type EIP1193Provider,
   encodeAbiParameters,
   encodeFunctionData,
+  formatEther,
   hexToBytes,
   http,
   parseEventLogs,
@@ -997,6 +998,10 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
         if (n >= (signer === 'device' ? SEND_LIMIT : 1 << t.height)) {
           throw new Error(signer === 'device' ? 'Only the keys reserved for rotation are left. Rotate your key first.' : 'Key tree exhausted');
         }
+        // Checked again under the lock: two tabs or a crash bump can pass the early check.
+        if (signer === 'recovery' && !session.setup!.restore && n >= CREATE_LIMIT) {
+          throw new Error('Too many activation attempts on this device. Restore with your recovery phrase instead.');
+        }
         await raiseFloor(session.address, seed, n + 1); // on disk before the signature exists
         return bytesToHex(encodeSignature(signWithLeaf(t, n, hexToBytes(hash)), slot));
       });
@@ -1200,10 +1205,11 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     ]);
     // The deposit can pay the fee but not the amount sent.
     const value = calls.reduce((t, c) => t + (c.value ?? 0n), 0n);
-    if (balance < value + (maxFee > deposit ? maxFee - deposit : 0n)) {
+    const need = value + (maxFee > deposit ? maxFee - deposit : 0n);
+    if (balance < need) {
       throw new Error(
         signer === 'recovery'
-          ? 'Not enough APE for this reset. If a lost device may still be on the account, it can take what you send: send only the fee shown, then finish the restore at once.'
+          ? `Not enough APE for this reset. Send ${formatEther(need - balance)} APE to the account, no more: a lost device still on the account can take anything extra. Then finish the restore at once.`
           : 'Not enough APE to cover the amount and the network fee.',
       );
     }

@@ -1,6 +1,6 @@
 //! quanta-keygen: derive a key tree's public leaves natively.
 //!
-//!   quanta-keygen <epoch> <height> <out.bin>  < master.hex
+//!   quanta-keygen <chain_id> <epoch> <height> <out.bin>  < master.hex
 //!
 //! The master secret is read from stdin (64 hex chars, optional 0x) so it never
 //! shows up in shell history or process listings. Writes 32 * 2^height bytes of
@@ -21,11 +21,12 @@ fn hex(b: &[u8]) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 4 {
-        fail("usage: quanta-keygen <epoch> <height> <out.bin> < master.hex");
+    if args.len() != 5 {
+        fail("usage: quanta-keygen <chain_id> <epoch> <height> <out.bin> < master.hex");
     }
-    let epoch: u32 = args[1].parse().unwrap_or_else(|_| fail("bad epoch"));
-    let height: u8 = args[2].parse().unwrap_or_else(|_| fail("bad height"));
+    let chain_id: u64 = args[1].parse().unwrap_or_else(|_| fail("bad chain id"));
+    let epoch: u32 = args[2].parse().unwrap_or_else(|_| fail("bad epoch"));
+    let height: u8 = args[3].parse().unwrap_or_else(|_| fail("bad height"));
     if !(1..=quanta_keygen::MAX_HEIGHT).contains(&height) {
         fail("height must be 1..=20");
     }
@@ -43,10 +44,10 @@ fn main() {
         master[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
     }
 
-    let seeds = quanta_keygen::Seeds::derive(&master, epoch);
+    let seeds = quanta_keygen::Seeds::derive(&master, chain_id, epoch, height);
     let leaves = seeds.leaves(height);
     let root = quanta_keygen::root(&seeds.pk, &leaves);
-    std::fs::write(&args[3], leaves.concat())
+    std::fs::write(&args[4], leaves.concat())
         .unwrap_or_else(|e| fail(&format!("cannot write output: {e}")));
     println!(
         "root   0x{}\npkSeed 0x{}\nheight {height}",

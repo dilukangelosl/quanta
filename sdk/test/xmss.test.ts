@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveKeyTree, loadKeyTree, publicSeed, signWithLeaf, verify, Signer, LEN } from '../src/xmss.ts';
+import { deriveKeyTree, loadKeyTree, publicSeed, signWithLeaf, verify, Signer, LEN, type KeyId } from '../src/xmss.ts';
 
 const master = new Uint8Array(32).fill(7);
-const tree = deriveKeyTree(master, 0, 3);
+const id: KeyId = { chainId: 33139, epoch: 0, height: 3 };
+const tree = deriveKeyTree(master, id);
 const msg = new Uint8Array(32).fill(1);
 
 test('signatures verify against the root for every leaf', () => {
@@ -22,8 +23,19 @@ test('tampering with message, ots, path or leaf breaks verification', () => {
   assert.ok(!verify(tree, { ...sig, path }, msg));
 });
 
-test('epochs produce unrelated trees', () => {
-  assert.notDeepEqual(deriveKeyTree(master, 1, 3).root, tree.root);
+test('epoch, height and chain each give unrelated one time keys', () => {
+  const sig = (t: ReturnType<typeof deriveKeyTree>) => signWithLeaf(t, 0, msg).ots[0];
+  for (const other of [{ ...id, epoch: 1 }, { ...id, height: 4 }, { ...id, chainId: 1 }]) {
+    const t = deriveKeyTree(master, other);
+    assert.notDeepEqual(t.pkSeed, tree.pkSeed);
+    assert.notDeepEqual(t.levels[0][0], tree.levels[0][0]);
+    assert.notDeepEqual(sig(t), sig(tree));
+  }
+});
+
+test('a signature only verifies against the tree it was made for', () => {
+  const s = signWithLeaf(tree, 0, msg);
+  assert.ok(!verify({ ...tree, root: new Uint8Array(32).fill(3) }, s, msg));
 });
 
 test('signer persists before releasing a signature and never reuses a leaf', async () => {
@@ -45,13 +57,13 @@ test('a failed persist withholds the signature and still burns the leaf', async 
 
 test('loadKeyTree accepts matching leaves and rejects tampered ones', () => {
   const bytes = new Uint8Array(tree.levels[0].flatMap((l) => [...l]));
-  assert.deepEqual(loadKeyTree(master, 0, 3, bytes).root, tree.root);
-  assert.throws(() => loadKeyTree(master, 1, 3, bytes), /does not match/);
+  assert.deepEqual(loadKeyTree(master, id, bytes).root, tree.root);
+  assert.throws(() => loadKeyTree(master, { ...id, epoch: 1 }, bytes), /does not match/);
   const bad = bytes.slice();
   bad[7 * 32] ^= 1; // last leaf is always checked
-  assert.throws(() => loadKeyTree(master, 0, 3, bad), /does not match/);
+  assert.throws(() => loadKeyTree(master, id, bad), /does not match/);
 });
 
 test('publicSeed matches the derived tree', () => {
-  assert.deepEqual(publicSeed(master, 0), tree.pkSeed);
+  assert.deepEqual(publicSeed(master, id), tree.pkSeed);
 });

@@ -16,11 +16,28 @@ const DOMAIN_SK = 4;
 
 const u8 = (n: number) => Uint8Array.of(n & 0xff);
 const u32 = (n: number) => Uint8Array.of(n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+const u64 = (n: number) => {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n));
+  return b;
+};
 const H = (...parts: Uint8Array[]) => keccak_256(concatBytes(...parts));
 
 export interface PublicKey {
   root: Uint8Array;
   pkSeed: Uint8Array;
+  height: number;
+}
+
+/**
+ * Everything a key tree is derived from besides the master secret. Chain id
+ * and height are part of the derivation, so trees for different chains or
+ * heights never share a one time key. Reusing a whole KeyId reuses the keys:
+ * never rotate to an epoch you have used before.
+ */
+export interface KeyId {
+  chainId: number;
+  epoch: number;
   height: number;
 }
 
@@ -36,8 +53,10 @@ function chain(pkSeed: Uint8Array, leaf: number, index: number, x: Uint8Array, s
   return x;
 }
 
-function digits(pkSeed: Uint8Array, leaf: number, message: Uint8Array): number[] {
-  const d = H(pkSeed, u8(DOMAIN_MSG), u32(leaf), message);
+// The root is part of the digest (as in RFC 8391), so a signature is only
+// ever valid for the one tree it was made for.
+function digits(pkSeed: Uint8Array, root: Uint8Array, leaf: number, message: Uint8Array): number[] {
+  const d = H(pkSeed, u8(DOMAIN_MSG), u32(leaf), root, message);
   const out: number[] = [];
   for (const b of d) out.push(b >> 4, b & 0xf);
   const checksum = out.reduce((acc, x) => acc + MAX_STEP - x, 0);
@@ -56,19 +75,21 @@ function leafPublic(skSeed: Uint8Array, pkSeed: Uint8Array, leaf: number) {
 const node = (pkSeed: Uint8Array, level: number, index: number, l: Uint8Array, r: Uint8Array) =>
   H(pkSeed, u8(DOMAIN_NODE), u8(level), u32(index), l, r);
 
-function seeds(master: Uint8Array, epoch: number, height: number) {
+function seeds(master: Uint8Array, { chainId, epoch, height }: KeyId) {
   if (master.length !== 32) throw new Error('master secret must be 32 bytes');
+  if (!Number.isSafeInteger(chainId) || chainId < 1) throw new Error('chainId out of range');
   if (!Number.isInteger(height) || height < 1 || height > MAX_HEIGHT) throw new Error('height out of range');
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new Error('epoch out of range');
+  const id = concatBytes(u64(chainId), u8(height), u32(epoch));
   return {
-    skSeed: H(utf8ToBytes('quanta.v1.sk'), u32(epoch), master),
-    pkSeed: H(utf8ToBytes('quanta.v1.pk'), u32(epoch), master),
+    skSeed: H(utf8ToBytes('quanta.v2.sk'), id, master),
+    pkSeed: H(utf8ToBytes('quanta.v2.pk'), id, master),
   };
 }
 
-/** Public seed of key tree `epoch`. One hash, so wallets can find the active epoch cheaply. */
-export function publicSeed(master: Uint8Array, epoch: number): Uint8Array {
-  return seeds(master, epoch, 1).pkSeed;
+/** Public seed of a key tree. One hash, so wallets can find the active epoch cheaply. */
+export function publicSeed(master: Uint8Array, id: KeyId): Uint8Array {
+  return seeds(master, id).pkSeed;
 }
 
 function buildTree(skSeed: Uint8Array, pkSeed: Uint8Array, height: number, leaves: Uint8Array[]): KeyTree {
@@ -83,13 +104,14 @@ function buildTree(skSeed: Uint8Array, pkSeed: Uint8Array, height: number, leave
 }
 
 /**
- * Derive key tree number `epoch` from a 32 byte master secret.
- * Use a new epoch for every rotation: the account refuses roots it has seen before.
+ * Derive a key tree from a 32 byte master secret.
+ * Use a new epoch for every rotation: the account refuses public seeds it has seen before.
  * Cost is 2**height * 67 * 15 hashes: about 5s at height 10 in JS. For larger
  * trees use the native quanta-keygen binary and {@link loadKeyTree}.
  */
-export function deriveKeyTree(master: Uint8Array, epoch: number, height: number): KeyTree {
-  const { skSeed, pkSeed } = seeds(master, epoch, height);
+export function deriveKeyTree(master: Uint8Array, id: KeyId): KeyTree {
+  const { skSeed, pkSeed } = seeds(master, id);
+  const { height } = id;
   const leaves: Uint8Array[] = [];
   for (let i = 0; i < 1 << height; i++) leaves.push(leafPublic(skSeed, pkSeed, i));
   return buildTree(skSeed, pkSeed, height, leaves);
@@ -99,16 +121,11 @@ export function deriveKeyTree(master: Uint8Array, epoch: number, height: number)
  * Build a key tree from leaves computed by native/quanta-keygen.
  * The leaf file is not trusted blindly: the first, last and `spotChecks`
  * random leaves are recomputed here and must match, which catches a wrong
- * master, epoch or height and any divergence in the native implementation.
+ * master or KeyId and any divergence in the native implementation.
  */
-export function loadKeyTree(
-  master: Uint8Array,
-  epoch: number,
-  height: number,
-  leafBytes: Uint8Array,
-  spotChecks = 16,
-): KeyTree {
-  const { skSeed, pkSeed } = seeds(master, epoch, height);
+export function loadKeyTree(master: Uint8Array, id: KeyId, leafBytes: Uint8Array, spotChecks = 16): KeyTree {
+  const { skSeed, pkSeed } = seeds(master, id);
+  const { height } = id;
   const count = 1 << height;
   if (leafBytes.length !== count * 32) throw new Error(`expected ${count * 32} bytes of leaves`);
   const leaves: Uint8Array[] = [];
@@ -135,7 +152,7 @@ export interface RawSignature {
 export function signWithLeaf(tree: KeyTree, leaf: number, message: Uint8Array): RawSignature {
   if (message.length !== 32) throw new Error('message must be a 32 byte hash');
   if (!Number.isInteger(leaf) || leaf < 0 || leaf >= 1 << tree.height) throw new Error('leaf out of range');
-  const ots = digits(tree.pkSeed, leaf, message).map((d, i) =>
+  const ots = digits(tree.pkSeed, tree.root, leaf, message).map((d, i) =>
     chain(tree.pkSeed, leaf, i, secret(tree.skSeed, leaf, i), 0, d),
   );
   const path: Uint8Array[] = [];
@@ -143,9 +160,9 @@ export function signWithLeaf(tree: KeyTree, leaf: number, message: Uint8Array): 
   return { leaf, ots, path };
 }
 
-/** Recompute the root implied by a signature. Mirrors XMSS.computeRoot. */
-export function computeRoot(pk: Omit<PublicKey, 'root'>, sig: RawSignature, message: Uint8Array): Uint8Array {
-  const pubs = digits(pk.pkSeed, sig.leaf, message).map((d, i) =>
+/** Recompute the root implied by a signature made for `pk`. Mirrors XMSS.computeRoot. */
+export function computeRoot(pk: PublicKey, sig: RawSignature, message: Uint8Array): Uint8Array {
+  const pubs = digits(pk.pkSeed, pk.root, sig.leaf, message).map((d, i) =>
     chain(pk.pkSeed, sig.leaf, i, sig.ots[i], d, MAX_STEP),
   );
   let cur = H(pk.pkSeed, u8(DOMAIN_LEAF), u32(sig.leaf), ...pubs);

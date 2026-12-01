@@ -34,11 +34,16 @@ pub struct Seeds {
 }
 
 impl Seeds {
-    pub fn derive(master: &Hash, epoch: u32) -> Self {
-        let e = epoch.to_be_bytes();
+    /// Chain id and height are part of the derivation, so key sets for
+    /// different chains or heights never share a one time key.
+    pub fn derive(master: &Hash, chain_id: u64, epoch: u32, height: u8) -> Self {
+        let mut id = [0u8; 13];
+        id[..8].copy_from_slice(&chain_id.to_be_bytes());
+        id[8] = height;
+        id[9..].copy_from_slice(&epoch.to_be_bytes());
         Seeds {
-            sk: keccak(&[b"quanta.v1.sk", &e, master]),
-            pk: keccak(&[b"quanta.v1.pk", &e, master]),
+            sk: keccak(&[b"quanta.v2.sk", &id, master]),
+            pk: keccak(&[b"quanta.v2.pk", &id, master]),
         }
     }
 
@@ -124,7 +129,7 @@ mod tests {
     fn matches_sdk_vectors() {
         let json = std::fs::read_to_string("../test/vectors/xmss.json").unwrap();
         let master = keccak(&[b"quanta test vector master, never use for funds"]);
-        let seeds = Seeds::derive(&master, 0);
+        let seeds = Seeds::derive(&master, 33139, 0, 4);
         assert_eq!(seeds.pk, field(&json, "pkSeed"));
         assert_eq!(root(&seeds.pk, &seeds.leaves(4)), field(&json, "root"));
     }

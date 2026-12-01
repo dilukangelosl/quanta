@@ -7,7 +7,8 @@ import { deriveKeyTree, signWithLeaf, encodeSignature } from '../src/xmss.ts';
 
 const hex = (b: Uint8Array) => '0x' + bytesToHex(b);
 const height = 4;
-const tree = deriveKeyTree(keccak_256(utf8ToBytes('quanta test vector master, never use for funds')), 0, height);
+const chainId = 33139;
+const tree = deriveKeyTree(keccak_256(utf8ToBytes('quanta test vector master, never use for funds')), { chainId, epoch: 0, height });
 
 const cases = [0, 1, 6, 15].map((leaf) => {
   const message = keccak_256(utf8ToBytes(`user op ${leaf}`));
@@ -16,5 +17,5 @@ const cases = [0, 1, 6, 15].map((leaf) => {
 
 writeFileSync(
   new URL('../../test/vectors/xmss.json', import.meta.url),
-  JSON.stringify({ root: hex(tree.root), pkSeed: hex(tree.pkSeed), height, cases }, null, 2) + '\n',
+  JSON.stringify({ chainId, root: hex(tree.root), pkSeed: hex(tree.pkSeed), height, cases }, null, 2) + '\n',
 );

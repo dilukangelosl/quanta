@@ -2,7 +2,7 @@
 // device's public key, then up to four account offers from approving devices.
 // Nothing here is trusted: the new device keeps only an offer that matches
 // the confirm code the user types (see src/pairing.ts).
-import { isCommitment, type DeviceKey } from '../src/pairing.ts';
+import { isMailboxId, type DeviceKey } from '../src/pairing.ts';
 
 export interface Store {
   get<T>(key: string): Promise<T | undefined>;
@@ -14,8 +14,12 @@ export interface Store {
 const TTL_MS = 15 * 60_000;
 const MAX_ENTRIES = 5_000;
 const MAX_OFFERS = 4;
-/** Live mailbox entries one client (IPv4 address or IPv6 /64) may hold. */
+/** Live mailbox entries one client (IPv4 address or IPv6 /64) may hold, and one IPv6 /48. */
 const MAX_PER_CLIENT = 3;
+const MAX_PER_48 = 12;
+const hex = (v: unknown, bytes: number): v is string => typeof v === 'string' && new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`).test(v);
+/** The IPv6 /48 a client key ("a:b:c:d::/64") belongs to, or null for IPv4. */
+const net48 = (client: string) => (client.endsWith('::/64') ? client.split(':').slice(0, 3).join(':') : null);
 const hex32 = (v: unknown): v is string => typeof v === 'string' && /^0x[0-9a-fA-F]{64}$/.test(v);
 const isKey = (k: unknown): k is DeviceKey => {
   const o = k as DeviceKey;
@@ -23,8 +27,8 @@ const isKey = (k: unknown): k is DeviceKey => {
 };
 const cleanKey = (k: DeviceKey): DeviceKey => ({ root: k.root, pkSeed: k.pkSeed, height: k.height });
 
-type Offer = { address: string; slot: number; recovery: DeviceKey };
-type Entry = { key: DeviceKey; at: number; offers: Offer[]; client: string };
+type Offer = { address: string; slot: number; recovery: DeviceKey; nonce: string };
+type Entry = { key: DeviceKey; mac: string; at: number; offers: Offer[]; client: string };
 
 /** `schedule` asks the host to call `sweep` later (a Durable Object alarm). */
 export function createPairing(store: Store, schedule: (at: number) => Promise<void> = async () => {}) {
@@ -39,12 +43,15 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
     const all = await store.list<Entry>('pair:');
     let live = 0;
     const perClient = new Map<string, number>();
+    const bump = (k: string) => perClient.set(k, (perClient.get(k) ?? 0) + 1);
     for (const [k, e] of all) {
       if (expired(e)) {
         await store.delete(k);
       } else {
         live++;
-        perClient.set(e.client, (perClient.get(e.client) ?? 0) + 1);
+        bump(e.client);
+        const n = net48(e.client);
+        if (n) bump(n);
       }
     }
     await store.put('meta:count', live);
@@ -60,29 +67,30 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
   async function pair(method: string, path: string, body: unknown, client = 'local') {
     const code = path.split('/')[3] ?? '';
     if (method === 'POST' && !code) {
-      // The commitment is keyed with a secret only the devices know, so the
-      // server can not check it; the approving device does.
-      const b = body as { code?: unknown; key?: unknown };
-      if (typeof b?.code !== 'string' || !isCommitment(b.code) || !isKey(b.key)) return json(400, { error: 'bad request' });
+      // The id and the MAC are derived from a secret only the devices know,
+      // so the server can not check them; the approving device does.
+      const b = body as { id?: unknown; key?: unknown; mac?: unknown };
+      if (typeof b?.id !== 'string' || !isMailboxId(b.id) || !isKey(b.key) || !hex(b.mac, 32)) return json(400, { error: 'bad request' });
       const key = cleanKey(b.key);
-      const existing = await store.get<Entry>(`pair:${b.code}`);
-      if (existing && !expired(existing)) {
-        return JSON.stringify(existing.key) === JSON.stringify(key) ? json(200, { code: b.code }) : json(409, { error: 'code taken' });
-      }
+      const existing = await store.get<Entry>(`pair:${b.id}`);
+      if (existing && !expired(existing)) return json(409, { error: 'id taken' });
       const n = await count();
       if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
       const mine = (await store.get<number>(`client:${client}`)) ?? 0;
-      if (mine >= MAX_PER_CLIENT) return json(429, { error: 'too many pending links, wait a few minutes' });
-      await store.put(`pair:${b.code}`, { key, at: Date.now(), offers: [], client } satisfies Entry);
+      const block = net48(client);
+      const mine48 = block ? ((await store.get<number>(`client:${block}`)) ?? 0) : 0;
+      if (mine >= MAX_PER_CLIENT || mine48 >= MAX_PER_48) return json(429, { error: 'too many pending links, wait a few minutes' });
+      await store.put(`pair:${b.id}`, { key, mac: b.mac, at: Date.now(), offers: [], client } satisfies Entry);
       await store.put(`client:${client}`, mine + 1);
+      if (block) await store.put(`client:${block}`, mine48 + 1);
       await store.put('meta:count', n + (existing ? 0 : 1));
       if (n === 0) await schedule(Date.now() + TTL_MS);
-      return json(200, { code: b.code });
+      return json(200, { id: b.id });
     }
-    if (!isCommitment(code)) return json(404, { error: 'not found' });
+    if (!isMailboxId(code)) return json(404, { error: 'not found' });
     const e = await store.get<Entry>(`pair:${code}`);
     if (!e || expired(e)) return json(404, { error: 'not found' });
-    if (method === 'GET') return json(200, { key: e.key, offers: e.offers });
+    if (method === 'GET') return json(200, { key: e.key, mac: e.mac, offers: e.offers });
     if (method === 'POST') {
       const o = body as Partial<Offer>;
       if (
@@ -91,11 +99,12 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
         !Number.isInteger(o.slot) ||
         (o.slot as number) < 1 ||
         (o.slot as number) > 15 ||
-        !isKey(o.recovery)
+        !isKey(o.recovery) ||
+        !hex(o.nonce, 8)
       ) {
         return json(400, { error: 'bad offer' });
       }
-      const offer: Offer = { address: o.address, slot: o.slot as number, recovery: cleanKey(o.recovery) };
+      const offer: Offer = { address: o.address, slot: o.slot as number, recovery: cleanKey(o.recovery), nonce: o.nonce };
       if (!e.offers.some((x) => JSON.stringify(x) === JSON.stringify(offer))) {
         if (e.offers.length >= MAX_OFFERS) return json(409, { error: 'too many offers for this code' });
         e.offers.push(offer);

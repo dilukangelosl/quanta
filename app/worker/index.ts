@@ -90,7 +90,10 @@ export class Relay extends DurableObject<Env> {
     }
     if (url.pathname === '/api/relay' && req.method === 'POST') {
       if (!body || Array.isArray(body)) return reply(200, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
-      this.#relay ??= createRelayer(this.env);
+      this.#relay ??= createRelayer(this.env, {
+        get: (k) => this.ctx.storage.get(k),
+        put: (k, v) => this.ctx.storage.put(k, v),
+      });
       return reply(200, await this.#relay(body as never, req.headers.get('x-quanta-client') ?? 'unknown'));
     }
     if (url.pathname === '/api/pair' || url.pathname.startsWith('/api/pair/')) {

@@ -496,6 +496,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             const spent = await budget();
             const raw = await wallet.signTransaction(prepared as never);
             txNonce = (prepared as { nonce?: number }).nonce;
+            const prevSigned = txNonce === undefined ? undefined : signedAt.get(txNonce);
+            // A definite refusal never used this nonce: hand it back to whoever had it.
+            const unclaim = () => txNonce !== undefined && (prevSigned ? signedAt.set(txNonce, prevSigned) : signedAt.delete(txNonce));
             if (txNonce !== undefined) {
               signedAt.set(txNonce, keccak256(raw));
               if (signedAt.size > 256) signedAt.delete(signedAt.keys().next().value!);
@@ -509,16 +512,19 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               // have been accepted, so say so rather than inviting a retry.
               const code = (e as { code?: number; cause?: { code?: number } }).code ?? (e as { cause?: { code?: number } }).cause?.code;
               const text = String((e as Error).message);
-              if ((code === -32003 || /condition not met/i.test(text)) && attempt < 2) continue;
+              if ((code === -32003 || /condition not met/i.test(text)) && attempt < 2) {
+                unclaim();
+                continue;
+              }
               // Definite rejections: the transaction can not be in the pool.
-              if (/insufficient funds/i.test(text)) throw new RpcError('relayer is out of funds, try again later', NOT_SENT);
+              if (/insufficient funds/i.test(text)) throw (unclaim(), new RpcError('relayer is out of funds, try again later', NOT_SENT));
               const status = (e as { status?: number; cause?: { status?: number } }).status ?? (e as { cause?: { status?: number } }).cause?.status;
               if (
                 code === -32003 ||
                 (status !== undefined && status >= 400 && status < 500 && status !== 408) ||
                 /condition not met|max fee per gas less than block base fee|intrinsic gas too low|exceeds the configured cap|tx fee/i.test(text)
               ) {
-                throw new RpcError('account state changed, try again', -32500);
+                throw (unclaim(), new RpcError('account state changed, try again', -32500));
               }
               // Might have been accepted: charge the budget as if it was. A
               // storage error here must not turn an unclear send into a refusal.
@@ -633,8 +639,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             }
             // Burned, or a later relay owns the nonce: either way wait (outside
             // the queue, bounded) for the nonce to be used before deciding.
-            for (let i = 0; i < 24; i++) {
-              if ((await publicClient.getTransactionCount({ address: wallet.account.address }).catch(() => at)) > at) break;
+            // Bounded by the clock, with quick single reads, so a hanging RPC can
+            // not hold this account's lock for long.
+            const quick = <T,>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error('slow')), 5000))]);
+            for (const end = Date.now() + 120_000; Date.now() < end; ) {
+              if ((await quick(sender.getTransactionCount({ address: wallet.account.address })).catch(() => at)) > at) break;
               await new Promise((r) => setTimeout(r, 5000));
             }
             const blockNumber = await publicClient.getBlockNumber();

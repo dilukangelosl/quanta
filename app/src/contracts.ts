@@ -6,8 +6,8 @@ import { ACCOUNT_INIT_CODE } from './accountInitCode.ts';
 export const FACTORY = '0xfFf139c0686507b29070c40629B8b4811E839096' as const;
 /** QuantaPaymaster: pays for a recovery key's resetDevices, once per account every 30 days. */
 export const PAYMASTER = '0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3' as const;
-/** QuantaRescue v5.5: the relayer funds the paymaster through it, atomically. */
-export const RESCUE = '0xa144c4F1aC431cC37eCA21c48dAd8B07B7AD03b4' as const;
+/** QuantaRescue v5.9: the relayer funds the paymaster through it, atomically. */
+export const RESCUE = '0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59' as const;
 /** keccak256 of the runtime code of every account this factory deploys. */
 export const ACCOUNT_CODEHASH = '0x697df1443849c36aeef5a9fe2be0bd40c0e9a7d5599b955996c5b3a8bf24a17f' as const;
 
@@ -44,5 +44,5 @@ export const PAYMASTER_MAX_FEE = 250_000_000_000n;
 
 export const rescueAbi = parseAbi([
   'struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }',
-  'function depositAndHandle(address payee, PackedUserOperation[] ops, address beneficiary) payable',
+  'function depositAndHandle(address payee, uint256 required, PackedUserOperation[] ops, address beneficiary) payable',
 ]);

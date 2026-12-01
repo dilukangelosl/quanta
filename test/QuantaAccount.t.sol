@@ -62,6 +62,7 @@ contract QuantaAccountTest is Test {
         op.sender = address(account);
         op.signature = signature;
         op.nonce = signature.length >= 32 ? uint256(bytes32(signature)) << 64 : 0;
+        op.callData = abi.encodePacked(QuantaAccount.executeUserOp.selector);
         vm.prank(ENTRY_POINT);
         return account.validateUserOp(op, hash, 0);
     }
@@ -97,6 +98,14 @@ contract QuantaAccountTest is Test {
         QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](1);
         calls[0] = QuantaAccount.Call(address(account), 0, data);
         vm.expectRevert(err);
+        _exec(slot, calls);
+    }
+
+    function _selfRevertTo(uint256 slot, address target, bytes memory data) internal {
+        _prime(slot);
+        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](1);
+        calls[0] = QuantaAccount.Call(target, 0, data);
+        vm.expectRevert(QuantaAccount.ForbiddenCall.selector);
         _exec(slot, calls);
     }
 
@@ -186,6 +195,7 @@ contract QuantaAccountTest is Test {
         QuantaAccount other = new QuantaAccount(ENTRY_POINT, keccak256("other root"), rec.pkSeed, rec.height);
         PackedUserOperation memory op;
         op.signature = sig;
+        op.callData = abi.encodePacked(QuantaAccount.executeUserOp.selector);
         vm.prank(ENTRY_POINT);
         assertEq(other.validateUserOp(op, message, 0), 1);
     }
@@ -202,6 +212,7 @@ contract QuantaAccountTest is Test {
         (, bytes32 message, bytes memory sig) = _case(".recovery", 0);
         PackedUserOperation memory op;
         op.signature = sig;
+        op.callData = abi.encodePacked(QuantaAccount.executeUserOp.selector);
         vm.prank(ENTRY_POINT);
         account.validateUserOp(op, message, 1 ether);
         assertEq(ENTRY_POINT.balance, 1 ether);
@@ -296,11 +307,37 @@ contract QuantaAccountTest is Test {
         _exec(1, calls);
     }
 
+    function test_OnlyExecuteUserOpCallDataValidates() public {
+        (, bytes32 message, bytes memory sig) = _case(".recovery", 0);
+        PackedUserOperation memory op;
+        op.sender = address(account);
+        op.signature = sig;
+        // A direct call (here validateUserOp itself, which a thief could use to
+        // burn another key's leaf during execution) is never a valid operation.
+        op.callData = abi.encodeCall(QuantaAccount.validateUserOp, (op, message, 0));
+        vm.prank(ENTRY_POINT);
+        assertEq(account.validateUserOp(op, message, 0), 1);
+        assertEq(_nextLeaf(0), 0, "leaf burned by a non executeUserOp op");
+    }
+
+    function test_EntryPointOnlyForDepositsAndWithdrawals() public {
+        _selfRevertTo(0, ENTRY_POINT, abi.encodeWithSignature("incrementNonce(uint192)", uint192(0)));
+        // Deposits and withdrawals are allowed.
+        _prime(0);
+        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](2);
+        calls[0] = QuantaAccount.Call(ENTRY_POINT, 0, abi.encodeWithSignature("depositTo(address)", address(account)));
+        calls[1] = QuantaAccount.Call(
+            ENTRY_POINT, 0, abi.encodeWithSignature("withdrawTo(address,uint256)", address(this), 0)
+        );
+        _exec(0, calls);
+    }
+
     function test_NonceLaneMustMatchSlot() public {
         (, bytes32 message, bytes memory sig) = _case(".recovery", 0);
         PackedUserOperation memory op;
         op.sender = address(account);
         op.signature = sig;
+        op.callData = abi.encodePacked(QuantaAccount.executeUserOp.selector);
         op.nonce = uint256(3) << 64; // slot 0 signature in lane 3
         vm.prank(ENTRY_POINT);
         assertEq(account.validateUserOp(op, message, 0), 1);
@@ -370,6 +407,19 @@ contract QuantaAccountTest is Test {
         assertEq(address(f.createAccount(rec.root, rec.pkSeed, rec.height)), predicted);
         assertEq(address(f.createAccount(rec.root, rec.pkSeed, rec.height)), predicted);
         assertTrue(f.getAddress(keccak256("other"), rec.pkSeed, rec.height) != predicted, "key not bound to address");
+    }
+
+    function test_GasResetDevicesWorstCase() public {
+        for (uint256 i = 1; i < 16; ++i) {
+            _self(
+                0, abi.encodeCall(QuantaAccount.addKey, (i, keccak256(abi.encode(i)), keccak256(abi.encode(i, 1)), 10))
+            );
+        }
+        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](1);
+        calls[0] = QuantaAccount.Call(address(account), 0, abi.encodeCall(QuantaAccount.resetDevices, ()));
+        uint256 g = gasleft();
+        _exec(0, calls);
+        emit log_named_uint("resetDevices with 15 devices", g - gasleft());
     }
 
     function test_GasValidateUserOp() public {

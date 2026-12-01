@@ -86,6 +86,11 @@ contract QuantaAccount {
     error SlotTaken();
     error NotRecovery();
     error RevokedSigner();
+    error ForbiddenCall();
+
+    /// EntryPoint functions an account may call: depositTo(address), withdrawTo(address,uint256).
+    bytes4 private constant DEPOSIT_TO = 0xb760faf9;
+    bytes4 private constant WITHDRAW_TO = 0x205c2878;
 
     /// Transient storage slot holding (signer slot + 1) while an operation executes.
     uint256 private constant SIGNER = uint256(keccak256("quanta.account.signer")) - 1;
@@ -121,7 +126,15 @@ contract QuantaAccount {
         onlyEntryPoint
         returns (uint256 validationData)
     {
-        validationData = _validateSignature(userOp.signature, userOpHash, userOp.nonce);
+        // Only operations that execute through executeUserOp are valid. Any
+        // other callData would be called on this account directly by the
+        // EntryPoint, skipping the revocation and signer checks there (and could
+        // even replay validateUserOp to burn another key's leaves).
+        if (userOp.callData.length < 4 || bytes4(userOp.callData[0:4]) != this.executeUserOp.selector) {
+            validationData = SIG_VALIDATION_FAILED;
+        } else {
+            validationData = _validateSignature(userOp.signature, userOpHash, userOp.nonce);
+        }
         if (missingAccountFunds != 0) {
             // The EntryPoint verifies the deposit itself; ignoring the result is the reference behaviour.
             (bool ok,) = payable(msg.sender).call{value: missingAccountFunds}("");
@@ -149,6 +162,17 @@ contract QuantaAccount {
             tstore(signer, add(slot, 1))
         }
         for (uint256 i; i < calls.length; ++i) {
+            // The EntryPoint is only reachable for deposits and withdrawals, so
+            // no key can bump another lane's nonce (incrementNonce) to cancel
+            // the recovery key's pending operations.
+            if (calls[i].target == entryPoint) {
+                bytes memory d = calls[i].data;
+                bytes4 sel;
+                assembly ("memory-safe") {
+                    sel := mload(add(d, 32))
+                }
+                if (d.length < 4 || (sel != DEPOSIT_TO && sel != WITHDRAW_TO)) revert ForbiddenCall();
+            }
             _call(calls[i].target, calls[i].value, calls[i].data);
         }
         assembly ("memory-safe") {

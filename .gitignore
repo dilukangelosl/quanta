@@ -25,3 +25,8 @@ native/target/
 # Foundry keeps per run history and lock files next to run-latest.json
 broadcast/**/run-[0-9]*.json
 broadcast/**/*.lock
+!.env.extension
+
+# Extension build and wrangler state
+dist-ext/
+.wrangler/

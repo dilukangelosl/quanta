@@ -25,8 +25,9 @@ contract QuantaFactory {
     function getAddress(bytes32 root, bytes32 pkSeed, uint8 height) public view returns (address) {
         bytes32 initCodeHash =
             keccak256(abi.encodePacked(type(QuantaAccount).creationCode, abi.encode(entryPoint, root, pkSeed, height)));
-        return address(
-            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), bytes32(0), initCodeHash))))
-        );
+        return
+            address(
+                uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), bytes32(0), initCodeHash))))
+            );
     }
 }

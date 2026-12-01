@@ -178,17 +178,22 @@ export function verify(pk: PublicKey, sig: RawSignature, message: Uint8Array): b
   return equal(computeRoot(pk, sig, message), pk.root);
 }
 
-/** abi.encode(uint32 leaf, bytes32[] ots, bytes32[] path), the layout QuantaAccount decodes. */
-export function encodeSignature(sig: RawSignature): Uint8Array {
+/**
+ * abi.encode(uint8 slot, uint32 leaf, bytes32[] ots, bytes32[] path), the
+ * canonical layout QuantaAccount accepts. `slot` is the signer's key slot on
+ * the account: 0 for the recovery key, 1 and up for devices.
+ */
+export function encodeSignature(sig: RawSignature, slot: number): Uint8Array {
+  if (!Number.isInteger(slot) || slot < 0 || slot > 15) throw new Error('slot out of range');
   const word = (n: number) => {
     const w = new Uint8Array(32);
     new DataView(w.buffer).setUint32(28, n);
     return w;
   };
-  const otsOffset = 3 * 32;
+  const otsOffset = 4 * 32;
   const pathOffset = otsOffset + 32 * (1 + sig.ots.length);
   return concatBytes(
-    word(sig.leaf), word(otsOffset), word(pathOffset),
+    word(slot), word(sig.leaf), word(otsOffset), word(pathOffset),
     word(sig.ots.length), ...sig.ots,
     word(sig.path.length), ...sig.path,
   );
@@ -226,11 +231,11 @@ export class Signer {
     return (1 << this.#tree.height) - this.#next;
   }
 
-  async sign(message: Uint8Array): Promise<Uint8Array> {
+  async sign(message: Uint8Array, slot: number): Promise<Uint8Array> {
     const leaf = this.#next;
     if (leaf >= 1 << this.#tree.height) throw new Error('key tree exhausted, rotate the key');
     this.#next = leaf + 1;
     await this.#persist(this.#next);
-    return encodeSignature(signWithLeaf(this.#tree, leaf, message));
+    return encodeSignature(signWithLeaf(this.#tree, leaf, message), slot);
   }
 }

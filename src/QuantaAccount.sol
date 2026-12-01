@@ -17,16 +17,20 @@ struct PackedUserOperation {
 }
 
 /// @title QuantaAccount
-/// @notice ERC 4337 smart account whose only authority is a hash based,
-///         post quantum signature (see XMSS.sol).
+/// @notice ERC 4337 smart account whose only authority is a set of hash based,
+///         post quantum keys (see XMSS.sol), one per device.
 /// @dev Design choices worth knowing before you review:
 ///      * No ECDSA fallback, no owner EOA, no guardian. Anything that can move
 ///        funds is quantum breakable, so it is not here.
 ///      * No proxy and no upgrade path. The code you audit is the code that
 ///        runs. Moving to a new implementation means moving funds.
-///      * One time key reuse is the catastrophic failure mode of this scheme,
-///        so the account refuses any leaf at or below the last one it accepted.
-///        Leaves may be skipped (an operation that never landed burns its leaf).
+///      * One time key reuse is the catastrophic failure mode of this scheme.
+///        Every signer (slot) has its own key tree and its own leaf counter, so
+///        two devices never draw from the same pool of one time keys. Within a
+///        slot the account refuses any leaf at or below the last one accepted.
+///      * Slot 0 is the recovery key, derived from the owner's backup phrase.
+///        It can be rotated but never removed, so the account is always
+///        recoverable. Device slots hold keys from per device random secrets.
 ///      * No ERC 1271. A view function cannot consume a leaf, so off chain
 ///        signatures would bypass the on chain reuse guard.
 contract QuantaAccount {
@@ -36,27 +40,34 @@ contract QuantaAccount {
         bytes data;
     }
 
+    struct Key {
+        /// Merkle root of the key tree.
+        bytes32 root;
+        /// Public seed that tweaks every hash of the key tree.
+        bytes32 pkSeed;
+        /// Lowest leaf that may still sign. Everything below is burned.
+        uint32 nextLeaf;
+        /// The tree holds 2**height one time keys.
+        uint8 height;
+    }
+
     uint256 internal constant SIG_VALIDATION_SUCCESS = 0;
     uint256 internal constant SIG_VALIDATION_FAILED = 1;
     uint8 public constant MAX_HEIGHT = 20;
+    uint256 public constant RECOVERY_SLOT = 0;
+    uint256 public constant MAX_SLOTS = 16;
 
     address public immutable entryPoint;
 
-    /// Merkle root of the current key tree.
-    bytes32 public root;
-    /// Public seed that tweaks every hash of the current key tree.
-    bytes32 public pkSeed;
-    /// Lowest leaf that may still sign. Everything below is burned.
-    uint32 public nextLeaf;
-    /// Height of the current key tree: it holds 2**height one time keys.
-    uint8 public height;
-    /// Every public seed this account has ever used. The SDK derives the seed
-    /// from master, chain id, epoch and height, the same inputs as the one time
-    /// keys, so a retired key set can never come back with nextLeaf reset,
-    /// even under a different root or height.
+    /// Signer slot to its current key. An empty root means the slot is free.
+    mapping(uint256 => Key) public keys;
+    /// Every public seed this account has ever used, in any slot. The SDK
+    /// derives the seed from the same inputs as the one time keys, so a
+    /// retired key set can never come back with its counter reset.
     mapping(bytes32 => bool) public usedSeeds;
 
-    event KeyRotated(bytes32 indexed root, bytes32 pkSeed, uint8 height);
+    event KeySet(uint256 indexed slot, bytes32 root, bytes32 pkSeed, uint8 height);
+    event KeyRemoved(uint256 indexed slot);
 
     error NotEntryPoint();
     error NotSelf();
@@ -67,15 +78,23 @@ contract QuantaAccount {
         _;
     }
 
+    modifier onlySelf() {
+        if (msg.sender != address(this)) revert NotSelf();
+        _;
+    }
+
+    /// @param root_ etc. are the recovery key (slot 0). Devices are added by
+    ///        signed user operations, so nobody can front run deployment with a
+    ///        key of their own: the address commits to the recovery key alone.
     constructor(address entryPoint_, bytes32 root_, bytes32 pkSeed_, uint8 height_) {
         entryPoint = entryPoint_;
-        _setKey(root_, pkSeed_, height_);
+        _setKey(RECOVERY_SLOT, root_, pkSeed_, height_);
     }
 
     receive() external payable {}
 
     /// @notice Called by the EntryPoint during the validation phase.
-    /// @dev Signature layout: abi.encode(uint32 leaf, bytes32[] ots, bytes32[] path)
+    /// @dev Signature layout: abi.encode(uint8 slot, uint32 leaf, bytes32[] ots, bytes32[] path)
     ///      with 67 ots entries and `height` path entries, canonically encoded.
     ///      Anything else, malformed or merely padded, returns SIG_VALIDATION_FAILED.
     function validateUserOp(PackedUserOperation calldata userOp, bytes32 userOpHash, uint256 missingAccountFunds)
@@ -101,17 +120,26 @@ contract QuantaAccount {
         }
     }
 
-    /// @notice Replace the key tree. Must be called by the account itself,
-    ///         i.e. through a user operation signed by the current key.
-    /// @dev Rotate well before the tree runs out. The new tree starts at leaf 0.
-    function rotateKey(bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) external {
-        if (msg.sender != address(this)) revert NotSelf();
-        _setKey(newRoot, newPkSeed, newHeight);
+    /// @notice Install a key in `slot`: add a device, rotate a device or rotate
+    ///         the recovery key. Only through a user operation signed by a
+    ///         current key. The new tree starts at leaf 0.
+    function setKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) external onlySelf {
+        if (slot >= MAX_SLOTS) revert InvalidKey();
+        _setKey(slot, newRoot, newPkSeed, newHeight);
     }
 
-    /// @notice Number of signatures left before the key must be rotated.
-    function remainingSignatures() external view returns (uint256) {
-        return (uint256(1) << height) - nextLeaf;
+    /// @notice Remove a lost or retired device. The recovery slot can not be removed.
+    function removeKey(uint256 slot) external onlySelf {
+        if (slot == RECOVERY_SLOT || slot >= MAX_SLOTS || keys[slot].root == bytes32(0)) revert InvalidKey();
+        delete keys[slot];
+        emit KeyRemoved(slot);
+    }
+
+    /// @notice Number of signatures `slot` has left before it must rotate.
+    function remainingSignatures(uint256 slot) external view returns (uint256) {
+        Key storage k = keys[slot];
+        if (k.root == bytes32(0)) return 0;
+        return (uint256(1) << k.height) - k.nextLeaf;
     }
 
     function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
@@ -137,43 +165,50 @@ contract QuantaAccount {
     }
 
     function _validateSignature(bytes calldata signature, bytes32 userOpHash) internal returns (uint256) {
-        uint256 h = height;
-        // Exactly one byte string is accepted per (leaf, ots, path): the canonical
-        // encoding. Checking every head word up front also means abi.decode below
-        // can not revert, and a bundler can not pad or re encode a pending op.
-        uint256 otsAt = 0x60;
-        uint256 pathAt = otsAt + 0x20 + XMSS.LEN * 0x20;
-        if (signature.length != pathAt + 0x20 + h * 0x20) return SIG_VALIDATION_FAILED;
-        uint256 leafWord = uint256(bytes32(signature[0:32]));
-        if (
-            uint256(bytes32(signature[32:64])) != otsAt || uint256(bytes32(signature[64:96])) != pathAt
-                || uint256(bytes32(signature[otsAt:otsAt + 32])) != XMSS.LEN
-                || uint256(bytes32(signature[pathAt:pathAt + 32])) != h || leafWord < nextLeaf || leafWord >> h != 0
-        ) {
-            return SIG_VALIDATION_FAILED;
-        }
+        (bool ok, uint256 slot) = _canonicalHead(signature);
+        if (!ok) return SIG_VALIDATION_FAILED;
 
-        (uint32 leaf, bytes32[] memory ots, bytes32[] memory path) =
-            abi.decode(signature, (uint32, bytes32[], bytes32[]));
-        bytes32 r = root;
-        if (XMSS.computeRoot(pkSeed, r, leaf, userOpHash, ots, path) != r) return SIG_VALIDATION_FAILED;
+        Key storage key = keys[slot];
+        bytes32 root = key.root;
+        (, uint32 leaf, bytes32[] memory ots, bytes32[] memory path) =
+            abi.decode(signature, (uint8, uint32, bytes32[], bytes32[]));
+        if (XMSS.computeRoot(key.pkSeed, root, leaf, userOpHash, ots, path) != root) return SIG_VALIDATION_FAILED;
 
         // Burn this leaf and every skipped one before anything else can run.
-        nextLeaf = leaf + 1;
+        key.nextLeaf = leaf + 1;
         return SIG_VALIDATION_SUCCESS;
     }
 
-    function _setKey(bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) internal {
+    /// @dev Exactly one byte string is accepted per (slot, leaf, ots, path): the
+    ///      canonical encoding for a live slot, with a leaf the slot can still
+    ///      use. Checking every head word up front also means abi.decode can
+    ///      not revert, and a bundler can not pad or re encode a pending op.
+    function _canonicalHead(bytes calldata signature) internal view returns (bool, uint256) {
+        if (signature.length < 0x80) return (false, 0);
+        uint256 slot = uint256(bytes32(signature[0:32]));
+        if (slot >= MAX_SLOTS) return (false, 0);
+        Key storage key = keys[slot];
+        if (key.root == bytes32(0)) return (false, 0);
+
+        uint256 h = key.height;
+        uint256 otsAt = 0x80;
+        uint256 pathAt = otsAt + 0x20 + XMSS.LEN * 0x20;
+        if (signature.length != pathAt + 0x20 + h * 0x20) return (false, 0);
+        uint256 leafWord = uint256(bytes32(signature[32:64]));
+        bool ok = uint256(bytes32(signature[64:96])) == otsAt && uint256(bytes32(signature[96:128])) == pathAt
+            && uint256(bytes32(signature[otsAt:otsAt + 32])) == XMSS.LEN
+            && uint256(bytes32(signature[pathAt:pathAt + 32])) == h && leafWord >= key.nextLeaf && leafWord >> h == 0;
+        return (ok, slot);
+    }
+
+    function _setKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) internal {
         if (newRoot == bytes32(0) || newPkSeed == bytes32(0) || newHeight == 0 || newHeight > MAX_HEIGHT) {
             revert InvalidKey();
         }
         if (usedSeeds[newPkSeed]) revert InvalidKey();
         usedSeeds[newPkSeed] = true;
-        root = newRoot;
-        pkSeed = newPkSeed;
-        height = newHeight;
-        nextLeaf = 0;
-        emit KeyRotated(newRoot, newPkSeed, newHeight);
+        keys[slot] = Key({root: newRoot, pkSeed: newPkSeed, nextLeaf: 0, height: newHeight});
+        emit KeySet(slot, newRoot, newPkSeed, newHeight);
     }
 
     function _call(address target, uint256 value, bytes calldata data) internal {

@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn matches_sdk_vectors() {
         let json = std::fs::read_to_string("../test/vectors/xmss.json").unwrap();
-        let master = keccak(&[b"quanta test vector master, never use for funds"]);
+        let master = keccak(&[b"quanta test vector recovery, never use for funds"]);
         let seeds = Seeds::derive(&master, 33139, 0, 4);
         assert_eq!(seeds.pk, field(&json, "pkSeed"));
         assert_eq!(root(&seeds.pk, &seeds.leaves(4)), field(&json, "root"));

@@ -41,16 +41,16 @@ test('a signature only verifies against the tree it was made for', () => {
 test('signer persists before releasing a signature and never reuses a leaf', async () => {
   const saved: number[] = [];
   const signer = new Signer(tree, 6, async (n) => void saved.push(n));
-  await signer.sign(msg);
-  await signer.sign(msg);
+  await signer.sign(msg, 1);
+  await signer.sign(msg, 1);
   assert.deepEqual(saved, [7, 8]);
-  await assert.rejects(signer.sign(msg), /exhausted/);
+  await assert.rejects(signer.sign(msg, 1), /exhausted/);
 });
 
 test('a failed persist withholds the signature and still burns the leaf', async () => {
   let fail = true;
   const signer = new Signer(tree, 0, async () => { if (fail) throw new Error('disk'); });
-  await assert.rejects(signer.sign(msg), /disk/);
+  await assert.rejects(signer.sign(msg, 1), /disk/);
   fail = false;
   assert.equal(signer.remaining, 7);
 });

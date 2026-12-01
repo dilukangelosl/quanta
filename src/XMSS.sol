@@ -46,11 +46,7 @@ library XMSS {
         return _rootFromPath(pkSeed, leaf, _leafFromSignature(pkSeed, root, leaf, message, ots), path);
     }
 
-    function messageDigest(bytes32 pkSeed, bytes32 root, uint32 leaf, bytes32 message)
-        internal
-        pure
-        returns (bytes32)
-    {
+    function messageDigest(bytes32 pkSeed, bytes32 root, uint32 leaf, bytes32 message) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(pkSeed, DOMAIN_MSG, leaf, root, message));
     }
 

@@ -29,8 +29,13 @@ struct PackedUserOperation {
 ///        two devices never draw from the same pool of one time keys. Within a
 ///        slot the account refuses any leaf at or below the last one accepted.
 ///      * Slot 0 is the recovery key, derived from the owner's backup phrase.
-///        It can be rotated but never removed, so the account is always
-///        recoverable. Device slots hold keys from per device random secrets.
+///        Only the recovery key itself can rotate it, and it can never be
+///        removed, so a stolen device can not lock the owner out of recovery.
+///        Device slots hold keys from per device random secrets.
+///      * Every operation executes through executeUserOp, so the account knows
+///        which slot signed it while it runs. Key management checks that
+///        signer: devices may add devices, remove devices and rotate their own
+///        key; only the recovery key may rotate itself or reset all devices.
 ///      * No ERC 1271. A view function cannot consume a leaf, so off chain
 ///        signatures would bypass the on chain reuse guard.
 contract QuantaAccount {
@@ -72,6 +77,12 @@ contract QuantaAccount {
     error NotEntryPoint();
     error NotSelf();
     error InvalidKey();
+    error SlotTaken();
+    error NotRecovery();
+    error RevokedSigner();
+
+    /// Transient storage slot holding (signer slot + 1) while an operation executes.
+    uint256 private constant SIGNER = uint256(keccak256("quanta.account.signer")) - 1;
 
     modifier onlyEntryPoint() {
         if (msg.sender != entryPoint) revert NotEntryPoint();
@@ -110,29 +121,59 @@ contract QuantaAccount {
         }
     }
 
-    function execute(address target, uint256 value, bytes calldata data) external onlyEntryPoint {
-        _call(target, value, data);
-    }
-
-    function executeBatch(Call[] calldata calls) external onlyEntryPoint {
+    /// @notice ERC 4337 v0.7 execution entry. callData is this selector
+    ///         followed by abi.encode(Call[]). The EntryPoint passes the whole
+    ///         user operation, so the signing slot is known while it runs.
+    function executeUserOp(PackedUserOperation calldata userOp, bytes32) external onlyEntryPoint {
+        // Validation already proved the signature is canonical for a live slot.
+        uint256 slot = uint256(bytes32(userOp.signature[0:32]));
+        // A key removed after validation (earlier in the same bundle) can no longer act.
+        if (keys[slot].root == bytes32(0)) revert RevokedSigner();
+        Call[] memory calls = abi.decode(userOp.callData[4:], (Call[]));
+        uint256 signer = SIGNER;
+        assembly ("memory-safe") {
+            tstore(signer, add(slot, 1))
+        }
         for (uint256 i; i < calls.length; ++i) {
             _call(calls[i].target, calls[i].value, calls[i].data);
         }
+        assembly ("memory-safe") {
+            tstore(signer, 0)
+        }
     }
 
-    /// @notice Install a key in `slot`: add a device, rotate a device or rotate
-    ///         the recovery key. Only through a user operation signed by a
-    ///         current key. The new tree starts at leaf 0.
-    function setKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) external onlySelf {
-        if (slot >= MAX_SLOTS) revert InvalidKey();
+    /// @notice Register a new device in an empty slot. Any current key may do this.
+    function addKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) external onlySelf {
+        _signer();
+        if (slot == RECOVERY_SLOT || slot >= MAX_SLOTS) revert InvalidKey();
+        if (keys[slot].root != bytes32(0)) revert SlotTaken();
         _setKey(slot, newRoot, newPkSeed, newHeight);
+    }
+
+    /// @notice Replace the signer's own key with a fresh tree. The recovery key
+    ///         rotates slot 0 this way; nothing else can touch slot 0.
+    function rotateKey(bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) external onlySelf {
+        _setKey(_signer(), newRoot, newPkSeed, newHeight);
     }
 
     /// @notice Remove a lost or retired device. The recovery slot can not be removed.
     function removeKey(uint256 slot) external onlySelf {
+        _signer();
         if (slot == RECOVERY_SLOT || slot >= MAX_SLOTS || keys[slot].root == bytes32(0)) revert InvalidKey();
         delete keys[slot];
         emit KeyRemoved(slot);
+    }
+
+    /// @notice Remove every device. Recovery key only, used when restoring
+    ///         after devices were lost or stolen.
+    function resetDevices() external onlySelf {
+        if (_signer() != RECOVERY_SLOT) revert NotRecovery();
+        for (uint256 slot = 1; slot < MAX_SLOTS; ++slot) {
+            if (keys[slot].root != bytes32(0)) {
+                delete keys[slot];
+                emit KeyRemoved(slot);
+            }
+        }
     }
 
     /// @notice Number of signatures `slot` has left before it must rotate.
@@ -201,6 +242,17 @@ contract QuantaAccount {
         return (ok, slot);
     }
 
+    /// @dev The slot that signed the operation now executing. Reverts outside one.
+    function _signer() internal view returns (uint256) {
+        uint256 signer = SIGNER;
+        uint256 v;
+        assembly ("memory-safe") {
+            v := tload(signer)
+        }
+        if (v == 0) revert NotSelf();
+        return v - 1;
+    }
+
     function _setKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight) internal {
         if (newRoot == bytes32(0) || newPkSeed == bytes32(0) || newHeight == 0 || newHeight > MAX_HEIGHT) {
             revert InvalidKey();
@@ -211,7 +263,7 @@ contract QuantaAccount {
         emit KeySet(slot, newRoot, newPkSeed, newHeight);
     }
 
-    function _call(address target, uint256 value, bytes calldata data) internal {
+    function _call(address target, uint256 value, bytes memory data) internal {
         (bool ok, bytes memory ret) = target.call{value: value}(data);
         if (!ok) {
             assembly ("memory-safe") {

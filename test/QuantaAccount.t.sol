@@ -64,13 +64,24 @@ contract QuantaAccountTest is Test {
         return account.validateUserOp(op, hash, 0);
     }
 
-    function _self(bytes memory data) internal {
+    /// Runs `calls` as an operation signed by `slot`, the way the EntryPoint does.
+    function _exec(uint256 slot, QuantaAccount.Call[] memory calls) internal {
+        PackedUserOperation memory op;
+        op.sender = address(account);
+        op.signature = abi.encode(slot);
+        op.callData = abi.encodePacked(QuantaAccount.executeUserOp.selector, abi.encode(calls));
         vm.prank(ENTRY_POINT);
-        account.execute(address(account), 0, data);
+        account.executeUserOp(op, bytes32(0));
+    }
+
+    function _self(uint256 slot, bytes memory data) internal {
+        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](1);
+        calls[0] = QuantaAccount.Call(address(account), 0, data);
+        _exec(slot, calls);
     }
 
     function _addDevice() internal {
-        _self(abi.encodeCall(QuantaAccount.setKey, (1, dev.root, dev.pkSeed, dev.height)));
+        _self(0, abi.encodeCall(QuantaAccount.addKey, (1, dev.root, dev.pkSeed, dev.height)));
     }
 
     function _nextLeaf(uint256 slot) internal view returns (uint32 n) {
@@ -164,7 +175,7 @@ contract QuantaAccountTest is Test {
         vm.expectRevert(QuantaAccount.NotEntryPoint.selector);
         account.validateUserOp(op, bytes32(0), 0);
         vm.expectRevert(QuantaAccount.NotEntryPoint.selector);
-        account.execute(address(this), 1, "");
+        account.executeUserOp(op, bytes32(0));
     }
 
     function test_PaysPrefund() public {
@@ -176,59 +187,92 @@ contract QuantaAccountTest is Test {
         assertEq(ENTRY_POINT.balance, 1 ether);
     }
 
-    function test_ExecuteAndBatch() public {
+    function test_ExecutesBatchesAndBubblesReverts() public {
         Target t = new Target();
-        vm.prank(ENTRY_POINT);
-        account.execute(address(t), 1 ether, abi.encodeCall(Target.set, (42)));
+        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](1);
+        calls[0] = QuantaAccount.Call(address(t), 1 ether, abi.encodeCall(Target.set, (42)));
+        _exec(0, calls);
         assertEq(t.value(), 42);
         assertEq(address(t).balance, 1 ether);
 
-        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](2);
+        calls = new QuantaAccount.Call[](2);
         calls[0] = QuantaAccount.Call(address(t), 0, abi.encodeCall(Target.set, (1)));
         calls[1] = QuantaAccount.Call(address(t), 0, abi.encodeCall(Target.boom, ()));
-        vm.prank(ENTRY_POINT);
         vm.expectRevert(bytes("boom"));
-        account.executeBatch(calls);
+        _exec(0, calls);
     }
 
-    function test_KeyManagementOnlyBySelf() public {
+    function test_KeyManagementOnlyInsideASignedOperation() public {
         vm.expectRevert(QuantaAccount.NotSelf.selector);
-        account.setKey(1, dev.root, dev.pkSeed, dev.height);
+        account.addKey(1, dev.root, dev.pkSeed, dev.height);
+        // Even the account calling itself outside executeUserOp has no signer.
+        vm.prank(address(account));
+        vm.expectRevert(QuantaAccount.NotSelf.selector);
+        account.addKey(1, dev.root, dev.pkSeed, dev.height);
+    }
+
+    function test_DeviceCanNotTouchTheRecoveryKey() public {
         _addDevice();
-        vm.expectRevert(QuantaAccount.NotSelf.selector);
-        account.removeKey(1);
+        // No way to name slot 0: addKey refuses it, rotateKey only rotates the signer.
+        vm.expectRevert(QuantaAccount.InvalidKey.selector);
+        _self(1, abi.encodeCall(QuantaAccount.addKey, (0, keccak256("r"), keccak256("s"), 10)));
+        vm.expectRevert(QuantaAccount.InvalidKey.selector);
+        _self(1, abi.encodeCall(QuantaAccount.removeKey, (0)));
+        vm.expectRevert(QuantaAccount.NotRecovery.selector);
+        _self(1, abi.encodeCall(QuantaAccount.resetDevices, ()));
+
+        _self(1, abi.encodeCall(QuantaAccount.rotateKey, (keccak256("d2"), keccak256("d2s"), 10)));
+        (bytes32 r0,,,) = account.keys(0);
+        (bytes32 r1,,,) = account.keys(1);
+        assertEq(r0, rec.root, "recovery changed");
+        assertEq(r1, keccak256("d2"), "device did not rotate itself");
+    }
+
+    function test_AddKeyNeverOverwrites() public {
+        _addDevice();
+        vm.expectRevert(QuantaAccount.SlotTaken.selector);
+        _self(0, abi.encodeCall(QuantaAccount.addKey, (1, keccak256("x"), keccak256("y"), 10)));
     }
 
     function test_RemoveDeviceRevokesIt() public {
         _addDevice();
-        _self(abi.encodeCall(QuantaAccount.removeKey, (1)));
+        _self(0, abi.encodeCall(QuantaAccount.removeKey, (1)));
         (, bytes32 message, bytes memory sig) = _case(".device", 0);
         assertEq(_validate(sig, message), 1, "removed device still signs");
-        // and it can never come back
-        vm.prank(ENTRY_POINT);
+        // and its key can never come back
         vm.expectRevert(QuantaAccount.InvalidKey.selector);
-        account.execute(
-            address(account), 0, abi.encodeCall(QuantaAccount.setKey, (1, dev.root, dev.pkSeed, dev.height))
-        );
+        _self(0, abi.encodeCall(QuantaAccount.addKey, (1, dev.root, dev.pkSeed, dev.height)));
     }
 
-    function test_RecoverySlotCanRotateButNotBeRemoved() public {
-        vm.prank(ENTRY_POINT);
-        vm.expectRevert(QuantaAccount.InvalidKey.selector);
-        account.execute(address(account), 0, abi.encodeCall(QuantaAccount.removeKey, (0)));
+    function test_RemovedSignerCanNotExecuteLaterInTheBundle() public {
+        _addDevice();
+        // Validated while live, then removed by an earlier op in the same bundle.
+        _self(0, abi.encodeCall(QuantaAccount.removeKey, (1)));
+        Target t = new Target();
+        QuantaAccount.Call[] memory calls = new QuantaAccount.Call[](1);
+        calls[0] = QuantaAccount.Call(address(t), 0, abi.encodeCall(Target.set, (7)));
+        vm.expectRevert(QuantaAccount.RevokedSigner.selector);
+        _exec(1, calls);
+    }
 
-        _self(abi.encodeCall(QuantaAccount.setKey, (0, keccak256("r2"), keccak256("s2"), 10)));
-        (bytes32 r,,,) = account.keys(0);
-        assertEq(r, keccak256("r2"));
+    function test_RecoveryRotatesItselfAndResetsDevices() public {
+        _addDevice();
+        _self(0, abi.encodeCall(QuantaAccount.addKey, (5, keccak256("d5"), keccak256("d5s"), 10)));
+        _self(0, abi.encodeCall(QuantaAccount.resetDevices, ()));
+        (bytes32 r1,,,) = account.keys(1);
+        (bytes32 r5,,,) = account.keys(5);
+        assertEq(r1, bytes32(0));
+        assertEq(r5, bytes32(0));
+
+        _self(0, abi.encodeCall(QuantaAccount.rotateKey, (keccak256("r2"), keccak256("s2"), 12)));
+        (bytes32 r0,,, uint8 h) = account.keys(0);
+        assertEq(r0, keccak256("r2"));
+        assertEq(h, 12);
     }
 
     function test_NeverReusesASeedInAnySlot() public {
-        // The recovery seed can not be installed as a device, under any root or height.
-        vm.prank(ENTRY_POINT);
         vm.expectRevert(QuantaAccount.InvalidKey.selector);
-        account.execute(
-            address(account), 0, abi.encodeCall(QuantaAccount.setKey, (3, keccak256("x"), rec.pkSeed, rec.height + 1))
-        );
+        _self(0, abi.encodeCall(QuantaAccount.addKey, (3, keccak256("x"), rec.pkSeed, rec.height + 1)));
     }
 
     function test_RejectsBadKeys() public {
@@ -236,9 +280,8 @@ contract QuantaAccountTest is Test {
         new QuantaAccount(ENTRY_POINT, bytes32(0), rec.pkSeed, 4);
         vm.expectRevert(QuantaAccount.InvalidKey.selector);
         new QuantaAccount(ENTRY_POINT, rec.root, rec.pkSeed, 21);
-        vm.prank(ENTRY_POINT);
         vm.expectRevert(QuantaAccount.InvalidKey.selector);
-        account.execute(address(account), 0, abi.encodeCall(QuantaAccount.setKey, (16, dev.root, dev.pkSeed, 4)));
+        _self(0, abi.encodeCall(QuantaAccount.addKey, (16, dev.root, dev.pkSeed, 4)));
     }
 
     function test_FactoryIsDeterministicAndIdempotent() public {

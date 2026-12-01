@@ -112,9 +112,12 @@ const bundler = createBundlerClient({
   userOperation: {
     // ApeChain's base fee barely moves and priority fees are ignored, so the
     // default 2x headroom only inflates the prefund the account must hold.
+    // Both providers: a lying one must not inflate what we ask the user to send.
     async estimateFeesPerGas() {
-      const { baseFeePerGas } = await publicClient.getBlock();
-      return { maxFeePerGas: ((baseFeePerGas ?? 0n) * 5n) / 4n, maxPriorityFeePerGas: 0n };
+      const [a, b] = (await Promise.all([publicClient.getBlock(), crossCheck.getBlock()])).map((x) => x.baseFeePerGas ?? 0n);
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      if (hi > (lo * 3n) / 2n + 1_000_000_000n) throw new Error('The two network providers disagree about fees. Try again shortly.');
+      return { maxFeePerGas: (lo * 5n) / 4n, maxPriorityFeePerGas: 0n };
     },
   },
 });
@@ -605,6 +608,7 @@ export async function checkLink(device: NewDevice, secret: string, offers: LinkO
   const seen = new Set<string>();
   const unique = offers.slice(0, MAX_OFFERS).filter((o) => {
     if (!o?.recovery || !h(o.address, 20) || !h(o.nonce, 8) || !h(o.recovery.root, 32) || !h(o.recovery.pkSeed, 32)) return false;
+    if (!Number.isInteger(o.slot) || o.slot < 1 || o.slot > 15 || o.recovery.height !== RECOVERY_HEIGHT) return false;
     const id = [o.address, o.slot, o.nonce, o.recovery.root, o.recovery.pkSeed, o.recovery.height].join(':').toLowerCase();
     return !seen.has(id) && !!seen.add(id);
   });
@@ -889,8 +893,13 @@ function ownEpoch(session: Session, pkSeed: Hex) {
   return -1;
 }
 
+/** The phrase while finishSetup holds it, so locking wipes it even mid flow. */
+let setupSecrets: { master: Uint8Array; tree: KeyTree } | null = null;
+
 export function lock(session: Session) {
   void markClosed();
+  setupSecrets?.master.fill(0);
+  setupSecrets?.tree.skSeed.fill(0);
   session.secret.fill(0);
   session.tree.skSeed.fill(0);
   session.setup?.master?.fill(0);
@@ -1012,6 +1021,8 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
           throw new Error('Too many activation attempts on this device. Restore with your recovery phrase instead.');
         }
         await raiseFloor(session.address, seed, n + 1); // on disk before the signature exists
+        // Wiped by lock while a flow was waiting: stop before spending a leaf.
+        if (!t.skSeed.some((b) => b !== 0)) throw new Error('The wallet was locked. Unlock it and try again.');
         return bytesToHex(encodeSignature(signWithLeaf(t, n, hexToBytes(hash)), slot));
       });
     },
@@ -1283,7 +1294,8 @@ async function refuseSurprise(nonce: bigint) {
 type Sender = ((op: UserOperation<'0.7'>) => Promise<Hex>) & { funds?: (op: UserOperation<'0.7'>) => Promise<void> };
 /** A wallet refusal anywhere in the error chain (viem wraps it), or a send stopped for being on the wrong chain. */
 const rejected = (e: unknown) => {
-  for (let x = e as { code?: number; name?: string; cause?: unknown } | undefined; x; x = x.cause as typeof x) {
+  let x = e as { code?: number; name?: string; cause?: unknown } | undefined;
+  for (let depth = 0; x && depth < 10; depth++, x = x.cause as typeof x) {
     if (x.code === 4001 || x.name === 'UserRejectedRequestError' || x.name === 'ChainMismatchError') return true;
   }
   return false;
@@ -1417,8 +1429,10 @@ async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
     return getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
   };
   sender.funds = async (op) => {
+    // The outer transaction burns about as much gas again as the operation.
+    const need = requiredOf(op) * 2n;
     const have = await publicClient.getBalance({ address: from });
-    if (have < requiredOf(op)) throw new Error(`Your other wallet needs ${formatEther(requiredOf(op) - have)} more APE for this step. Nothing was signed.`);
+    if (have < need) throw new Error(`Your other wallet needs ${formatEther(need - have)} more APE for this step. Nothing was signed.`);
   };
   return sender;
 }
@@ -1431,11 +1445,13 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
   const send = eth ? await rescueSender(eth) : undefined;
   const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
   const tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
+  setupSecrets = { master, tree };
   try {
     return await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, send);
   } finally {
     master.fill(0);
     tree.skSeed.fill(0);
+    setupSecrets = null;
   }
 }
 
@@ -1541,5 +1557,6 @@ export async function balance(address: Address) {
     publicClient.getBalance({ address }),
     publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [address] }),
   ]);
-  return native + deposit;
+  // The EntryPoint deposit only pays network fees, so it is not spendable balance.
+  return { native, deposit };
 }

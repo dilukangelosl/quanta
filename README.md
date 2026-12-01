@@ -44,6 +44,7 @@ Validation costs roughly 190k gas, plus about 2.2k calldata bytes for the signat
 | `src/QuantaAccount.sol` | The ERC 4337 account |
 | `src/QuantaFactory.sol` | CREATE2 factory used as the initCode factory |
 | `sdk/` | TypeScript key generation, signing and the stateful `Signer` |
+| `native/` | Rust `quanta-keygen`, parallel key tree derivation for large trees |
 | `test/vectors/` | Signatures produced by the SDK and verified by the Solidity tests |
 
 ## Building and testing
@@ -76,11 +77,28 @@ const signer = new Signer(tree, nextLeafFromDisk, async (next) => {
 userOp.signature = await signer.sign(userOpHash);
 ```
 
+### Large key trees
+
+Height 10 takes about 5 seconds in JavaScript, height 16 would take minutes. The native generator does height 16 (65,536 signatures) in about 3 seconds on an 8 core laptop:
+
+```sh
+cd native && cargo build --release
+./target/release/quanta-keygen 0 16 leaves.bin < master.hex
+```
+
+The master secret is read from stdin so it stays out of shell history and process listings. Only public leaves are written. Load them in the SDK:
+
+```ts
+const tree = loadKeyTree(master, 0, 16, readFileSync('leaves.bin'));
+```
+
+`loadKeyTree` recomputes the first, last and a random sample of leaves in JavaScript and refuses the file if any of them differ.
+
 Deploy through `QuantaFactory.createAccount(root, pkSeed, height, salt)` and point your bundler at the EntryPoint the factory was built with (v0.7 or v0.8).
 
 ## Known limitations
 
-* Height 10 key generation takes a few seconds in JavaScript; height 16 takes minutes. A native or WASM implementation would help.
+* Key generation in the browser is still JavaScript only. A WASM build of `native/` is the obvious next step.
 * The master secret has to be backed up, and after a restore the signer needs a safe starting leaf. See SECURITY.md.
 * No social recovery yet. Any recovery path has to be post quantum too, and that design is still open.
 * Contract deployment and bundler submission still pass through ECDSA EOAs you do not control. Those can not move your funds, but they can censor.

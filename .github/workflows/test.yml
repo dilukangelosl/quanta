@@ -56,3 +56,19 @@ jobs:
 
       - name: Vectors are up to date
         run: npm run vectors && git diff --exit-code ../test/vectors
+
+  native:
+    name: Native keygen
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - run: cargo fmt --check
+      - run: cargo test --release

@@ -13,12 +13,12 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 | Chain | Contract | Address |
 | --- | --- | --- |
 | ApeChain (33139) | QuantaFactory v5.1 | [`0xfFf139c0686507b29070c40629B8b4811E839096`](https://apescan.io/address/0xfFf139c0686507b29070c40629B8b4811E839096#code) |
-| ApeChain (33139) | QuantaPaymaster v5.2 | [`0xe258678e675a73B51ad8bdB41567788e5d189913`](https://apescan.io/address/0xe258678e675a73B51ad8bdB41567788e5d189913#code) |
+| ApeChain (33139) | QuantaPaymaster v5.3 | [`0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f`](https://apescan.io/address/0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
 
 Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0xfFf139c0686507b29070c40629B8b4811E839096). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 
-Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`, v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772` and v5 `0xF573220D418612B14fF2008C26c4f391EfE93B7d`. Their accounts keep working on chain, but the current wallet does not open them.
+Retired factories: v1 `0x73D026d5670FdB2000e495BeD499b2BaE08b271C`, v2 `0x64d469bCF71B056d03De8D3f3DC4dDf986fFe685`, v3 `0x5071c0Faf524804755CE208754F6E3E3d9f32F56`, v4 `0x1b7Ab790793192c4DFaB318D46d0FE293F51d772` and v5 `0xF573220D418612B14fF2008C26c4f391EfE93B7d`. Retired paymaster: v5.2 `0xe258678e675a73B51ad8bdB41567788e5d189913` (its leftover deposit is not used by the app). Their accounts keep working on chain, but the current wallet does not open them.
 
 The wallet is live at https://quanta.blocklabsstudio.com (a Cloudflare Worker that also runs the relayer).
 
@@ -29,7 +29,7 @@ Every device gets its own key. Your 24 words are a recovery key, not something a
 1. **Create.** Write down the 24 word recovery phrase, then set a password for this device. Quanta builds two key sets on the device: the recovery key from your phrase, and a random key that belongs only to this device.
 2. **Fund and activate.** Send APE to your address, then press Activate. One transaction, signed with the recovery key, deploys the account and registers this device. A new account costs roughly 0.2 APE in fees. After that the app wipes the phrase; the paper copy is the only one.
 3. **Send.** Enter a recipient and amount. The review shows the most the network fee can be; confirm with your password and the wallet signs exactly what you reviewed.
-4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code. Type it under Devices on a device you already have, with your password, and approve. That device shows an 8 character code; type it on the new device to finish. The new device never sees your phrase. It can sign 24 hours later; until then every other device shows it, so a device approved by mistake or by trickery can be removed before it acts.
+4. **Add a device.** On the new device choose *Link to a wallet on another device*. It shows a 20 character code and six words. Type the code under Devices on a device you already have, with your password, check the six words match, and approve. That device shows an 8 character code; type it on the new device to finish. The new device never sees your phrase. It can sign 24 hours later; until then every other device shows it, so a device approved by mistake or by trickery can be removed before it acts.
 5. **Lost a device.** Remove it from the Devices list on any other device (your password is asked again). If every device is gone, or one was stolen, *Restore with recovery phrase* on a new one. That first removes every device (a paymaster pays this step, so a thief can not stop it by emptying the account), then rotates the recovery key and registers the new device. No device can touch the recovery key.
 6. **Watch key health.** Each device has 1,024 signatures per key set. Rotate when fewer than 64 are left; the last 4 are kept for the rotation itself.
 
@@ -152,8 +152,8 @@ Deploy through `QuantaFactory.createAccount(root, pkSeed, height)`; operations c
 ## Known limitations
 
 * Key generation in the browser is still JavaScript only. A WASM build of `native/` is the obvious next step.
-* Two uncoordinated restores from the same phrase (two browsers, or retrying on another device after one seemed to fail) pick the same recovery leaf about 1 time in 4,000. Restore on one device and wait for it.
-* Every device can spend everything. Per device limits and delays on new devices are not built yet; the recovery key is protected from devices.
+* Two uncoordinated restores from the same phrase (two browsers, or retrying on another device after one seemed to fail) pick the same recovery leaf about 1 time in 1,350. Restore on one device and wait for it.
+* Every device can spend everything; a newly linked device waits 24 hours, and the recovery key is protected from devices. Per device spending limits are not built yet.
 * Contract deployment and bundler submission still pass through ECDSA EOAs you do not control. Those can not move your funds, but they can censor.
 * The wallet only sends APE for now. Tokens, NFTs and dapp connections are next.
 

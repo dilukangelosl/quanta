@@ -545,9 +545,23 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       settle();
       return hash;
 
-      function settle(timeout?: number) {
-        publicClient
-          .waitForTransactionReceipt({ hash: txHash!, ...(timeout ? { timeout } : {}) })
+      /** Wait for the receipt until the deadline, riding out passing RPC errors. */
+      async function receipt(timeout: number) {
+        const deadline = Date.now() + timeout;
+        for (;;) {
+          const left = deadline - Date.now();
+          if (left <= 0) throw new Error('timeout');
+          try {
+            return await publicClient.waitForTransactionReceipt({ hash: txHash!, timeout: left });
+          } catch (e) {
+            if ((e as Error).name === 'WaitForTransactionReceiptTimeoutError') throw e;
+            await new Promise((r) => setTimeout(r, 5000));
+          }
+        }
+      }
+
+      function settle(timeout = 180_000) {
+        receipt(timeout)
           .then(async (r) => {
             // The owner's recovery reset landed: lift a client ban this same
             // account's thief provoked on their network, and no other.
@@ -583,15 +597,18 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             }
           })
           .catch(async () => {
-            // No receipt in time. If our nonce has moved past this transaction
-            // and it is nowhere to be found, it can never land: undo its charge
-            // so the account's reset for the day is not used up by nothing.
-            if (txNonce === undefined) return;
-            const [tx, n] = await Promise.all([
-              publicClient.getTransaction({ hash: txHash! }).catch(() => null),
-              publicClient.getTransactionCount({ address: wallet.account.address }),
+            // No receipt in time. Decide from chain state, at one block, never
+            // from a failed lookup: if the relayer has used this transaction's
+            // nonce and the operation's own nonce is still unused, ours did not
+            // run and never will. Only then undo its charge. Any read error
+            // leaves the charge in place.
+            if (txNonce === undefined || charged === undefined) return;
+            const blockNumber = await publicClient.getBlockNumber();
+            const [n, opNonce] = await Promise.all([
+              publicClient.getTransactionCount({ address: wallet.account.address, blockNumber }),
+              publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [op.sender, op.nonce >> 64n], blockNumber }),
             ]);
-            if (!tx && n > txNonce) await refund();
+            if (n > txNonce && opNonce === op.nonce) await refund();
           })
           .catch(() => {})
           .finally(() => inFlight.delete(lock));

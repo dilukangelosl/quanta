@@ -1,6 +1,6 @@
 // Cloudflare Worker: serves the wallet, the relayer at /api/relay and the
 // device link mailbox at /api/pair. All API state lives in one Durable
-// Object, so the in flight lock, the submission queue and the mailbox are
+// Object, so the per account lock, the submission queue and the mailbox are
 // consistent across the whole deployment, not per instance.
 import { DurableObject } from 'cloudflare:workers';
 import { createRelayer } from '../relayer/handler.ts';
@@ -9,7 +9,7 @@ import { createPairing } from '../relayer/pairing.ts';
 interface Env {
   RELAY: DurableObjectNamespace<Relay>;
   ASSETS: { fetch(req: Request): Promise<Response> };
-  LIMITER?: { limit(o: { key: string }): Promise<{ success: boolean }> };
+  LIMITER: { limit(o: { key: string }): Promise<{ success: boolean }> };
   RELAYER_PRIVATE_KEY: string;
   APECHAIN_RPC_URL?: string;
 }
@@ -22,33 +22,74 @@ const API_HEADERS = {
 };
 const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: API_HEADERS });
 
+/** Rate limit key: the full IPv4 address, or the /64 an IPv6 client controls. */
+function client(req: Request) {
+  const ip = req.headers.get('cf-connecting-ip');
+  if (!ip) return null;
+  return ip.includes(':') ? ip.split(':').slice(0, 4).join(':') + '::/64' : ip;
+}
+
+/** Read at most MAX_BODY bytes; null if the body is larger. */
+async function readCapped(req: Request) {
+  const reader = req.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) all.set(c, (at += c.byteLength) - c.byteLength);
+  return new TextDecoder().decode(all);
+}
+
 export class Relay extends DurableObject<Env> {
-  relay = createRelayer(this.env);
-  pair = createPairing(
+  // Built on first use, so a missing relayer key never takes the mailbox down.
+  #relay?: ReturnType<typeof createRelayer>;
+  pairing = createPairing(
     {
       get: (k) => this.ctx.storage.get(k),
       put: (k, v) => this.ctx.storage.put(k, v),
       delete: (k) => this.ctx.storage.delete(k),
+      list: (prefix) => this.ctx.storage.list({ prefix }),
     },
     33139,
+    async (at) => {
+      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(at);
+    },
   );
+
+  async alarm() {
+    await this.pairing.sweep();
+  }
 
   async fetch(req: Request) {
     const url = new URL(req.url);
-    const text = req.method === 'POST' ? await req.text() : '';
-    if (text.length > MAX_BODY) return reply(413, { error: 'too large' });
     let body: unknown = null;
-    try {
-      body = text ? JSON.parse(text) : null;
-    } catch {
-      return reply(400, { error: 'bad json' });
+    if (req.method === 'POST') {
+      const text = await readCapped(req);
+      if (text === null) return reply(413, { error: 'too large' });
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return reply(400, { error: 'bad json' });
+      }
     }
     if (url.pathname === '/api/relay' && req.method === 'POST') {
       if (!body || Array.isArray(body)) return reply(200, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
-      return reply(200, await this.relay(body as never, req.headers.get('cf-connecting-ip') ?? 'unknown'));
+      this.#relay ??= createRelayer(this.env);
+      return reply(200, await this.#relay(body as never, req.headers.get('x-quanta-client') ?? 'unknown'));
     }
     if (url.pathname === '/api/pair' || url.pathname.startsWith('/api/pair/')) {
-      const r = await this.pair(req.method, url.pathname, body);
+      const r = await this.pairing.pair(req.method, url.pathname, body);
       return reply(r.status, r.body);
     }
     return reply(404, { error: 'not found' });
@@ -59,8 +100,22 @@ export default {
   async fetch(req: Request, env: Env) {
     const url = new URL(req.url);
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
-    const ip = req.headers.get('cf-connecting-ip') ?? 'unknown';
-    if (env.LIMITER && !(await env.LIMITER.limit({ key: ip })).success) return reply(429, { error: 'rate limited' });
-    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(req);
+
+    const who = client(req);
+    if (!who) return reply(400, { error: 'no client address' });
+    if (!(await env.LIMITER.limit({ key: who })).success) return reply(429, { error: 'rate limited' });
+
+    if (req.method === 'POST') {
+      // A JSON content type forces a CORS preflight, which this API never
+      // answers, so other websites can not drive it from visitors' browsers.
+      if (!req.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
+        return reply(415, { error: 'content type must be application/json' });
+      }
+      const len = Number(req.headers.get('content-length') ?? NaN);
+      if (Number.isFinite(len) && len > MAX_BODY) return reply(413, { error: 'too large' });
+    }
+    const headers = new Headers(req.headers);
+    headers.set('x-quanta-client', who);
+    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(new Request(req, { headers }));
   },
 };

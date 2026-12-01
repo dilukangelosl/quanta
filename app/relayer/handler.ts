@@ -3,11 +3,11 @@
 // No public bundler serves ApeChain yet, so the wallet ships its own. It speaks
 // the standard bundler JSON RPC subset that viem uses, which means swapping in
 // a third party bundler later is mostly a URL change (also add it to the CSP
-// connect-src in vercel.json).
+// connect-src in public/_headers and the extension manifest).
 //
 // Trust model: the relayer fronts gas for handleOps and the EntryPoint refunds
 // it from the account. It can delay or drop operations but can never move user
-// funds, because every operation is authorised by the account's XMSS key.
+// funds, because every operation is authorised by one of the account's keys.
 //
 // ponytail: one operation per transaction and an in memory receipt cache.
 // Batching and a persistent mempool are the upgrade path if volume grows.
@@ -17,9 +17,11 @@ import {
   createPublicClient,
   createWalletClient,
   decodeFunctionData,
+  encodeFunctionData,
   http,
   keccak256,
   toHex,
+  zeroHash,
   type Address,
   type Hex,
 } from 'viem';
@@ -32,20 +34,21 @@ import {
   toPackedUserOperation,
   type UserOperation,
 } from 'viem/account-abstraction';
-import { FACTORY, ACCOUNT_CODEHASH, accountAddress, factoryAbi } from '../src/contracts.ts';
+import { FACTORY, ACCOUNT_CODEHASH, accountAbi, accountAddress, factoryAbi } from '../src/contracts.ts';
 
 // Gas the relayer is willing to front per operation. Deploying an account costs
-// about 1.3M gas and XMSS validation 190k to 260k depending on the digest. The
+// about 1.75M gas and XMSS validation 200k to 280k depending on the digest. The
 // account must hold limits times maxFeePerGas up front, so keep these tight.
 const VERIFICATION_GAS_DEPLOYED = 350_000n;
-const VERIFICATION_GAS_WITH_DEPLOY = 1_700_000n;
+const VERIFICATION_GAS_WITH_DEPLOY = 2_400_000n;
 const MAX_CALL_GAS = 3_000_000n;
-// Setup batches register a device and, on restore, rotate the recovery key.
+// Setup batches register a device and, on restore, rotate the recovery key
+// and reset devices.
 const UNDEPLOYED_CALL_GAS = 400_000n;
 // Canonical Quanta signature: 32 * (6 + 67 + height), height at most 20.
 const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
-// Per client, per instance. Put a platform rate limit (Vercel Firewall) in
-// front for anything shared; this only stops one client hammering one process.
+// Per client, inside the one Durable Object. The Worker applies a Cloudflare
+// rate limit in front as well.
 const RATE_LIMIT_PER_MINUTE = 60;
 
 type RpcRequest = { id?: unknown; method?: string; params?: unknown[] };
@@ -66,16 +69,24 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const publicClient = createPublicClient({ chain: apeChain, transport });
   const wallet = createWalletClient({ chain: apeChain, transport, account: privateKeyToAccount(key as Hex) });
   const receipts = new Map<Hex, Hex>();
-  const inFlight = new Set<Address>();
+  // One pending operation per account and nonce lane (one lane per key slot),
+  // so different devices of one account never block each other.
+  const inFlight = new Set<string>();
+  const lane = (op: UserOperation<'0.7'>) => `${op.sender.toLowerCase()}:${op.nonce >> 64n}`;
   let window = 0;
   const hits = new Map<string, number>();
-  // Every submission goes through one queue, so the relayer key never races
-  // itself for a transaction nonce. Behind a single Durable Object this holds
-  // across the whole deployment.
-  // ponytail: one submission at a time; shard by sender if volume ever needs it.
+  // Broadcasting goes through one queue, so the relayer key never races itself
+  // for a transaction nonce. Behind a single Durable Object this holds across
+  // the whole deployment. Validation and simulation happen before the queue,
+  // so junk never occupies it, and its depth is capped.
+  // ponytail: one broadcast at a time; shard by sender if volume ever needs it.
+  const MAX_QUEUE = 16;
+  let queued = 0;
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>) => {
-    const run = queue.then(fn, fn);
+    if (queued >= MAX_QUEUE) throw new RpcError('relayer busy, try again shortly', -32000);
+    queued++;
+    const run = queue.then(fn, fn).finally(() => queued--);
     queue = run.catch(() => {});
     return run;
   };
@@ -172,7 +183,13 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     const deployed = await checkIsQuanta(op);
     let callGasLimit = UNDEPLOYED_CALL_GAS;
     if (deployed) {
-      const g = await publicClient.estimateGas({ account: entryPoint07Address, to: op.sender, data: op.callData });
+      // The EntryPoint runs executeUserOp(packedOp, hash); estimate exactly that call.
+      const data = encodeFunctionData({
+        abi: accountAbi,
+        functionName: 'executeUserOp',
+        args: [toPackedUserOperation(op), zeroHash],
+      });
+      const g = await publicClient.estimateGas({ account: entryPoint07Address, to: op.sender, data });
       callGasLimit = (g * 13n) / 10n + 10_000n;
     }
     return {
@@ -182,54 +199,55 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     };
   }
 
-  function send(op: UserOperation<'0.7'>) {
-    return serial(() => sendNow(op));
-  }
-
-  async function sendNow(op: UserOperation<'0.7'>) {
+  async function send(op: UserOperation<'0.7'>) {
     // Free checks first, so junk never costs an RPC call.
     if (op.verificationGasLimit > VERIFICATION_GAS_WITH_DEPLOY || op.callGasLimit > MAX_CALL_GAS) {
       throw new RpcError('gas limits too high');
     }
     if (op.preVerificationGas < preVerificationGas(op)) throw new RpcError('preVerificationGas too low');
-    if (inFlight.has(op.sender)) throw new RpcError('an operation for this account is already pending', -32000);
-    await checkIsQuanta(op);
-    const { baseFeePerGas } = await publicClient.getBlock();
-    if (baseFeePerGas && op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
-    if (inFlight.has(op.sender)) throw new RpcError('an operation for this account is already pending', -32000);
-
-    const hash = getUserOperationHash({
-      chainId: apeChain.id,
-      entryPointAddress: entryPoint07Address,
-      entryPointVersion: '0.7',
-      userOperation: op,
-    });
-    inFlight.add(op.sender);
+    const key = lane(op);
+    if (inFlight.has(key)) throw new RpcError('an operation for this account is already pending', -32000);
+    inFlight.add(key);
+    let sent = false;
     try {
+      await checkIsQuanta(op);
+      const { baseFeePerGas } = await publicClient.getBlock();
+      if (baseFeePerGas && op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
+
+      const hash = getUserOperationHash({
+        chainId: apeChain.id,
+        entryPointAddress: entryPoint07Address,
+        entryPointVersion: '0.7',
+        userOperation: op,
+      });
       const request = {
         address: entryPoint07Address,
         abi: entryPoint07Abi,
         functionName: 'handleOps',
         args: [[toPackedUserOperation(op)], wallet.account.address],
       } as const;
-      // Simulate right before sending; a revert here costs the relayer nothing.
+      // Simulate before queueing; a revert here costs the relayer nothing.
       try {
         await publicClient.simulateContract({ ...request, account: wallet.account });
       } catch (e) {
         throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
       }
-      const tx = await wallet.writeContract({ ...request, maxFeePerGas: op.maxFeePerGas, maxPriorityFeePerGas: 0n });
+      // writeContract estimates gas again inside the queue, which catches state
+      // that changed since the simulation before anything is broadcast.
+      const tx = await serial(() => wallet.writeContract({ ...request, maxFeePerGas: op.maxFeePerGas, maxPriorityFeePerGas: 0n }));
+      sent = true;
       receipts.set(hash, tx);
       publicClient
         .waitForTransactionReceipt({ hash: tx })
         .catch(() => {})
-        .finally(() => inFlight.delete(op.sender));
+        .finally(() => inFlight.delete(key));
       return hash;
     } catch (e) {
-      inFlight.delete(op.sender);
       if (e instanceof RpcError) throw e;
       console.error(e); // details stay in the logs, never in the reply
       throw new RpcError('relayer could not submit, try again shortly', -32000);
+    } finally {
+      if (!sent) inFlight.delete(key);
     }
   }
 

@@ -3,8 +3,8 @@ import react from '@vitejs/plugin-react';
 import { createRelayer } from './relayer/handler.ts';
 import { createPairing } from './relayer/pairing.ts';
 
-// Serves the relayer at /api/relay during `npm run dev`, the same path the
-// Vercel function uses in production.
+// Serves the relayer and link mailbox at /api during `npm run dev`, the same
+// paths the Cloudflare Worker serves in production.
 function relayer(env: Record<string, string>): Plugin {
   return {
     name: 'quanta-relayer',
@@ -16,14 +16,32 @@ function relayer(env: Record<string, string>): Plugin {
       }
       const handle = createRelayer(env);
       const mem = new Map<string, unknown>();
-      const pair = createPairing(
-        { get: async (k) => mem.get(k) as never, put: async (k, v) => void mem.set(k, v), delete: async (k) => mem.delete(k) },
+      const { pair } = createPairing(
+        {
+          get: async (k) => mem.get(k) as never,
+          put: async (k, v) => void mem.set(k, v),
+          delete: async (k) => mem.delete(k),
+          list: async (prefix) => new Map([...mem].filter(([k]) => k.startsWith(prefix))) as never,
+        },
         33139,
       );
-      server.middlewares.use('/api/pair', async (req, res) => {
+      const readBody = async (req: import('node:http').IncomingMessage) => {
         let body = '';
-        for await (const chunk of req) body += chunk;
-        const r = await pair(req.method ?? 'GET', '/api/pair' + (req.url === '/' ? '' : req.url), body ? JSON.parse(body) : null);
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 64 * 1024) return null;
+        }
+        return body;
+      };
+      server.middlewares.use('/api/pair', async (req, res) => {
+        const text = await readBody(req);
+        let body: unknown = null;
+        try {
+          body = text ? JSON.parse(text) : null;
+        } catch {
+          body = null; // invalid JSON is rejected by the mailbox as a bad request
+        }
+        const r = text === null ? { status: 413, body: { error: 'too large' } } : await pair(req.method ?? 'GET', '/api/pair' + (req.url === '/' ? '' : req.url), body);
         res.statusCode = r.status;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(r.body));

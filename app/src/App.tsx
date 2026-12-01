@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { formatEther, getAddress, isAddress, parseEther, type Address } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
@@ -35,11 +35,9 @@ export default function App() {
     W.persistStorage().then(setPersistent);
     // Into the back/forward cache: lock, even mid unlock when no session exists yet.
     const closed = (e: PageTransitionEvent) => void (e.persisted ? W.lock() : W.markClosed());
-    // Back from the back/forward cache with a session still open: beat again.
-    const shown = (e: PageTransitionEvent) => e.persisted && W.startHeartbeat();
+    // A page always comes back from that cache locked, so no heartbeat restarts here.
     window.addEventListener('pagehide', closed);
-    window.addEventListener('pageshow', shown);
-    return () => (window.removeEventListener('pagehide', closed), window.removeEventListener('pageshow', shown));
+    return () => window.removeEventListener('pagehide', closed);
   }, []);
 
   const enter = useCallback(async (s: W.Session) => {
@@ -63,7 +61,7 @@ export default function App() {
 
   // Lock straight away, not inside a state updater React may run later.
   const live = useRef<W.Session | null>(null);
-  useEffect(() => void (live.current = session), [session]);
+  useLayoutEffect(() => void (live.current = session), [session]); // before paint, so a lock never misses it
   const lock = useCallback(() => {
     W.lock(live.current);
     live.current = null;

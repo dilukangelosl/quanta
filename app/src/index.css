@@ -493,3 +493,8 @@ button.address span {
   user-select: all;
 }
 
+
+.code.small-code {
+  font-size: 1.05rem;
+  letter-spacing: 0.02em;
+}

@@ -20,8 +20,11 @@ export default function App() {
     W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
     W.persistStorage().then(setPersistent);
     const closed = () => void W.markClosed();
+    // Back from the back/forward cache with a session still open: beat again.
+    const shown = (e: PageTransitionEvent) => e.persisted && W.startHeartbeat();
     window.addEventListener('pagehide', closed);
-    return () => window.removeEventListener('pagehide', closed);
+    window.addEventListener('pageshow', shown);
+    return () => (window.removeEventListener('pagehide', closed), window.removeEventListener('pageshow', shown));
   }, []);
 
   const enter = useCallback(async (s: W.Session) => {
@@ -84,7 +87,8 @@ export default function App() {
         )}
       </main>
       <footer className="foot">
-        {/iP(hone|ad|od)/.test(navigator.userAgent) && !window.matchMedia('(display-mode: standalone)').matches && (
+        {(/iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) &&
+          !window.matchMedia('(display-mode: standalone)').matches && (
           <p className="warn small">
             On iPhone and iPad, Safari can delete a website's storage after a week without visits. Add Quanta to your
             Home Screen and use it from there.
@@ -359,7 +363,10 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
     setError('');
     setStep('busy');
     try {
-      setLink({ ...(await W.requestLink(device!)), at: Date.now() });
+      // A fresh key too: an approval of the old code may already have used this one.
+      const d = await W.newDevice();
+      setLink({ ...(await W.requestLink(d)), at: Date.now() });
+      setDevice(d);
       setStep('code');
     } catch (e) {
       setError((e as Error).message);
@@ -370,8 +377,9 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
   useEffect(() => {
     if ((step !== 'code' && step !== 'confirm') || !link || !device) return;
     const t = setInterval(async () => {
-      // Stop showing the code well before the mailbox forgets it.
-      if (Date.now() - link.at > CODE_LIFETIME_MS) return setStep('expired');
+      // Stop showing the code well before the mailbox forgets it (the
+      // confirm step, once reached, does not expire).
+      if (step === 'code' && Date.now() - link.at > CODE_LIFETIME_MS) return setStep('expired');
       try {
         const offers = await W.pollLink(link.id, device, link.secret);
         if (offers.length && step === 'code') setStep('confirm');
@@ -420,6 +428,8 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
         <>
           <p className="muted">On a device that already has your wallet, open Devices, choose Approve a device and enter:</p>
           <p className="code">{formatCode(link.code)}</p>
+          <p className="muted small">Your other device will show six words. They must be exactly:</p>
+          <p className="code small-code">{device && W.deviceFingerprint(device)}</p>
           <p className="muted small">
             Only type this into your own Quanta wallet. Nobody from Quanta will ever ask you for it. It expires in 15
             minutes.
@@ -682,7 +692,13 @@ function Home(props: {
                   </a>
                 ) : (
                   <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>
-                    {a.status === 'failed' ? 'Replaced' : a.status === 'unknown' ? 'Unconfirmed, check Apescan' : 'Pending'}
+                    {a.status === 'failed'
+                      ? 'Replaced'
+                      : a.status === 'unknown'
+                        ? 'Unconfirmed, check Apescan'
+                        : a.status === 'refused'
+                          ? 'Not sent'
+                          : 'Pending'}
                   </span>
                 )}
               </li>
@@ -707,6 +723,7 @@ function DevicesCard(props: {
   const [removing, setRemoving] = useState<number | null>(null);
   const [working, setWorking] = useState(false);
   const [confirmCode, setConfirmCode] = useState('');
+  const [pending, setPending] = useState<W.PendingLink | null>(null);
   const [error, setError] = useState('');
 
   async function act(fn: () => Promise<void>) {
@@ -729,10 +746,27 @@ function DevicesCard(props: {
   const link = (e: FormEvent) => {
     e.preventDefault();
     act(async () => {
-      setConfirmCode(await W.linkDevice(props.session, code));
+      setPending(await W.fetchLink(code));
       setCode('');
     });
   };
+
+  // Only after the user confirmed the six words match the new device.
+  async function approve() {
+    setWorking(true);
+    setError('');
+    props.onBusy(true);
+    try {
+      setConfirmCode(await W.approveLink(props.session, pending!));
+      setPending(null);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setWorking(false);
+      props.onBusy(false);
+      props.onDone();
+    }
+  }
 
   const remove = (e: FormEvent) => {
     e.preventDefault();
@@ -788,6 +822,21 @@ function DevicesCard(props: {
             </button>
           </div>
         </form>
+      ) : pending ? (
+        <div className="note">
+          <strong>Check the new device shows exactly these six words:</strong>
+          <p className="code small-code">{pending.fingerprint}</p>
+          If any word differs, someone else's device is answering this code. Cancel and start again.
+          {error && <p className="error">{error}</p>}
+          <div className="row">
+            <button type="button" className="secondary" disabled={working} onClick={() => (setPending(null), setError(''))}>
+              They differ
+            </button>
+            <button type="button" disabled={working} onClick={approve}>
+              {working ? 'Approving' : 'They match, approve'}
+            </button>
+          </div>
+        </div>
       ) : confirmCode ? (
         <div className="note">
           <strong>Device approved.</strong> Type this code on the new device to finish:

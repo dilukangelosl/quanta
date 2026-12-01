@@ -15,6 +15,7 @@
 // it refuses if more than one offer matches. A malicious server that also saw
 // the code remains out of reach of these checks; see SECURITY.md.
 import { concat, hexToBytes, keccak256, numberToBytes, toBytes, type Address, type Hex } from 'viem';
+import { wordlist } from '@scure/bip39/wordlists/english.js';
 
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford base32, no I L O U
 
@@ -94,4 +95,20 @@ export function parseLinkCode(typed: string) {
   if (c.length !== LINK_CHARS || [...c].some((ch) => !ALPHABET.includes(ch))) return null;
   const secret = c.slice(0, SECRET_CHARS);
   return check(secret) === c.slice(SECRET_CHARS) ? secret : null;
+}
+
+/**
+ * Six words (66 bits) derived from a device key alone, not keyed with the link
+ * secret. Both devices show them and the user compares before approving, so
+ * even someone who knows the secret would have to grind 2^66 keys within the
+ * 15 minute window to pass off a key of their own.
+ */
+export function fingerprint(k: DeviceKey) {
+  let bits = BigInt(keccak256(concat([tag('quanta.link.v4.fingerprint'), ...key(k)])));
+  const words: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    words.push(wordlist[Number(bits >> 245n)]);
+    bits = (bits << 11n) & ((1n << 256n) - 1n);
+  }
+  return words.join(' ');
 }

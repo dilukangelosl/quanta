@@ -14,7 +14,8 @@ import {PackedUserOperation, QuantaAccount} from "./QuantaAccount.sol";
 ///      fee, leaving a bundler at most a few cents of preVerificationGas slack.
 ///      Each account with at least one device gets one paid reset every
 ///      RESET_INTERVAL; the in flight flag stops several from one bundle, and
-///      postOp always has enough gas to record it. No owner, no withdrawal:
+///      postOp always has enough gas to record it. It only pays inside
+///      transactions the Quanta relayer sends, which budgets it. No owner, no withdrawal:
 ///      fund it with small amounts through EntryPoint.depositTo. Bundlers that
 ///      follow ERC 7562 will not carry its operations (it is unstaked and uses
 ///      postOp); it is meant for the Quanta relayer or self bundling.
@@ -22,6 +23,10 @@ contract QuantaPaymaster {
     address public immutable entryPoint;
     /// Runtime code hash every genuine Quanta account has.
     bytes32 public immutable accountCodeHash;
+    /// The only sender whose bundles it pays for: the Quanta relayer, which
+    /// budgets sponsorship. Anyone else bundling resets could otherwise spend
+    /// the deposit outside that budget.
+    address public immutable relayer;
     uint256 public constant RESET_INTERVAL = 30 days;
 
     uint256 public constant MAX_VERIFICATION_GAS = 450_000;
@@ -40,9 +45,10 @@ contract QuantaPaymaster {
 
     error NotEntryPoint();
 
-    constructor(address entryPoint_, bytes32 accountCodeHash_) {
+    constructor(address entryPoint_, bytes32 accountCodeHash_, address relayer_) {
         entryPoint = entryPoint_;
         accountCodeHash = accountCodeHash_;
+        relayer = relayer_;
     }
 
     /// @dev Approves only: a deployed Quanta account with at least one device,
@@ -65,8 +71,9 @@ contract QuantaPaymaster {
             busy := tload(flag)
         }
         if (
-            userOp.initCode.length != 0 || account.codehash != accountCodeHash || busy != 0 || userOp.nonce >> 64 != 0
-                || userOp.signature.length < 32 || uint256(bytes32(userOp.signature[0:32])) != 0 || !_withinCaps(userOp)
+            tx.origin != relayer || userOp.initCode.length != 0 || account.codehash != accountCodeHash || busy != 0
+                || userOp.nonce >> 64 != 0 || userOp.signature.length < 32
+                || uint256(bytes32(userOp.signature[0:32])) != 0 || !_withinCaps(userOp)
                 || keccak256(userOp.callData) != keccak256(resetCallData(account))
                 || !_hasDevice(QuantaAccount(payable(account)))
         ) {

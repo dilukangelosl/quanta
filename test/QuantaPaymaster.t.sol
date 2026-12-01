@@ -7,12 +7,13 @@ import {QuantaPaymaster} from "../src/QuantaPaymaster.sol";
 
 contract QuantaPaymasterTest is Test {
     address constant ENTRY_POINT = address(0x4337);
+    address constant RELAYER = address(0xFE96);
     QuantaAccount account;
     QuantaPaymaster paymaster;
 
     function setUp() public {
         account = new QuantaAccount(ENTRY_POINT, keccak256("root"), keccak256("seed"), 12);
-        paymaster = new QuantaPaymaster(ENTRY_POINT, address(account).codehash);
+        paymaster = new QuantaPaymaster(ENTRY_POINT, address(account).codehash, RELAYER);
         _giveDevice(address(account));
     }
 
@@ -36,8 +37,15 @@ contract QuantaPaymasterTest is Test {
 
     /// The op is built by the caller first, so the prank is not spent on a view call.
     function _validate(PackedUserOperation memory op) internal returns (uint256 v) {
-        vm.prank(ENTRY_POINT);
+        vm.prank(ENTRY_POINT, RELAYER);
         (, v) = paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
+    }
+
+    function test_RefusesBundlesNotSentByTheRelayer() public {
+        PackedUserOperation memory op = _reset();
+        vm.prank(ENTRY_POINT, address(0xBAD));
+        (, uint256 v) = paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
+        assertEq(v, 1);
     }
 
     function test_PaysForARecoveryReset() public {
@@ -52,7 +60,7 @@ contract QuantaPaymasterTest is Test {
         vm.store(address(account), base, bytes32(uint256(1)));
         vm.store(address(account), bytes32(uint256(base) + 2), bytes32(uint256(10) << 32));
         PackedUserOperation memory op = _reset();
-        vm.prank(ENTRY_POINT);
+        vm.prank(ENTRY_POINT, RELAYER);
         uint256 g = gasleft();
         (, uint256 v) = paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
         uint256 used = g - gasleft();
@@ -116,11 +124,12 @@ contract QuantaPaymasterTest is Test {
     function test_OneResetPerBundle() public {
         // Both validations in one transaction, as handleOps does: a helper plays the EntryPoint.
         BundleSim sim = new BundleSim();
-        QuantaPaymaster pm = new QuantaPaymaster(address(sim), address(account).codehash);
+        QuantaPaymaster pm = new QuantaPaymaster(address(sim), address(account).codehash, RELAYER);
         PackedUserOperation memory a = _reset();
         a.callData = pm.resetCallData(address(account));
         a.paymasterAndData = abi.encodePacked(address(pm), uint128(100_000), uint128(60_000));
         PackedUserOperation memory b = a;
+        vm.prank(address(this), RELAYER);
         (uint256 first, uint256 second) = sim.validateTwice(pm, a, b);
         assertEq(first, 0);
         assertEq(second, 1, "second reset in the same bundle");
@@ -129,9 +138,9 @@ contract QuantaPaymasterTest is Test {
     function test_OnePaidResetPerInterval() public {
         vm.warp(1_000_000);
         PackedUserOperation memory op = _reset();
-        vm.prank(ENTRY_POINT);
+        vm.prank(ENTRY_POINT, RELAYER);
         (bytes memory context,) = paymaster.validatePaymasterUserOp(op, bytes32(0), 0);
-        vm.prank(ENTRY_POINT);
+        vm.prank(ENTRY_POINT, RELAYER);
         paymaster.postOp(0, context, 0, 0);
         op = _reset();
         assertEq(_validate(op), (uint256(1_000_000) + 30 days) << 208);

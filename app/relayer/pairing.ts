@@ -12,6 +12,9 @@ export interface Store {
 }
 
 const TTL_MS = 15 * 60_000;
+// Entries stay as tombstones this long after they expire, so a mailbox id can
+// never be claimed a second time by someone who saw the code.
+const KEEP_MS = 24 * 60 * 60_000;
 const MAX_ENTRIES = 5_000;
 const MAX_OFFERS = 4;
 /** Live mailbox entries one client (IPv4 address or IPv6 /64) may hold, and one IPv6 /48. */
@@ -45,9 +48,9 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
     const perClient = new Map<string, number>();
     const bump = (k: string) => perClient.set(k, (perClient.get(k) ?? 0) + 1);
     for (const [k, e] of all) {
-      if (expired(e)) {
+      if (Date.now() - e.at > KEEP_MS) {
         await store.delete(k);
-      } else {
+      } else if (!expired(e)) {
         live++;
         bump(e.client);
         const n = net48(e.client);
@@ -60,7 +63,7 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       if (n) await store.put(k, n);
       else await store.delete(k);
     }
-    if (live) await schedule(Date.now() + TTL_MS);
+    if (all.size) await schedule(Date.now() + TTL_MS);
   }
 
   /** `client` is the caller's rate limit identity, set by the Worker. */
@@ -72,8 +75,9 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       const b = body as { id?: unknown; key?: unknown; mac?: unknown };
       if (typeof b?.id !== 'string' || !isMailboxId(b.id) || !isKey(b.key) || !hex(b.mac, 32)) return json(400, { error: 'bad request' });
       const key = cleanKey(b.key);
+      // Never reuse an id, live or expired.
       const existing = await store.get<Entry>(`pair:${b.id}`);
-      if (existing && !expired(existing)) return json(409, { error: 'id taken' });
+      if (existing) return json(409, { error: 'id taken' });
       const n = await count();
       if (n >= MAX_ENTRIES) return json(503, { error: 'busy, try again in a few minutes' });
       const mine = (await store.get<number>(`client:${client}`)) ?? 0;
@@ -83,7 +87,7 @@ export function createPairing(store: Store, schedule: (at: number) => Promise<vo
       await store.put(`pair:${b.id}`, { key, mac: b.mac, at: Date.now(), offers: [], client } satisfies Entry);
       await store.put(`client:${client}`, mine + 1);
       if (block) await store.put(`client:${block}`, mine48 + 1);
-      await store.put('meta:count', n + (existing ? 0 : 1));
+      await store.put('meta:count', n + 1);
       if (n === 0) await schedule(Date.now() + TTL_MS);
       return json(200, { id: b.id });
     }

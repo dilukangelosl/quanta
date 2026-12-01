@@ -11,6 +11,7 @@ interface Env {
   MAILBOX: DurableObjectNamespace<Mailbox>;
   ASSETS: { fetch(req: Request): Promise<Response> };
   LIMITER: { limit(o: { key: string }): Promise<{ success: boolean }> };
+  LIMITER48: { limit(o: { key: string }): Promise<{ success: boolean }> };
   RELAYER_PRIVATE_KEY: string;
   APECHAIN_RPC_URL?: string;
 }
@@ -151,6 +152,9 @@ export default {
     const who = client(req);
     if (!who) return reply(400, { error: 'no client address' });
     if (!(await env.LIMITER.limit({ key: who })).success) return reply(429, { error: 'rate limited' });
+    // A whole IPv6 /48 is cheap to get, so it shares one larger budget at the edge too.
+    const net = who.endsWith('::/64') ? who.split(':').slice(0, 3).join(':') : null;
+    if (net && !(await env.LIMITER48.limit({ key: net })).success) return reply(429, { error: 'rate limited' });
     const headers = new Headers(req.headers);
     headers.set('x-quanta-client', who);
     const forwarded = new Request(req, { headers });

@@ -23,7 +23,10 @@
     { "tag": "v1", "new_sqlite_classes": ["Relay"] },
     { "tag": "v2", "new_sqlite_classes": ["Mailbox"] }
   ],
-  "ratelimits": [{ "name": "LIMITER", "namespace_id": "33139", "simple": { "limit": 60, "period": 60 } }],
+  "ratelimits": [
+    { "name": "LIMITER", "namespace_id": "33139", "simple": { "limit": 60, "period": 60 } },
+    { "name": "LIMITER48", "namespace_id": "33140", "simple": { "limit": 600, "period": 60 } }
+  ],
   // Off: request logs would record link mailbox ids.
   "observability": { "enabled": false }
   // RELAYER_PRIVATE_KEY is a secret: wrangler secret put RELAYER_PRIVATE_KEY

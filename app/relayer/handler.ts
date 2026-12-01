@@ -117,6 +117,8 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const MAX_QUEUE = 16;
   let queued = 0;
   let queue: Promise<unknown> = Promise.resolve();
+  /** The last transaction signed at each relayer nonce, so a burn never takes a nonce a later relay reused. */
+  const signedAt = new Map<number, Hex>();
   const serial = <T>(fn: () => Promise<T>) => {
     if (queued >= MAX_QUEUE) throw new RpcError('relayer busy, try again shortly', NOT_SENT);
     queued++;
@@ -494,6 +496,10 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             const spent = await budget();
             const raw = await wallet.signTransaction(prepared as never);
             txNonce = (prepared as { nonce?: number }).nonce;
+            if (txNonce !== undefined) {
+              signedAt.set(txNonce, keccak256(raw));
+              if (signedAt.size > 256) signedAt.delete(signedAt.keys().next().value!);
+            }
             txHash = keccak256(raw);
             try {
               await sender.request({ method: 'eth_sendRawTransactionConditional', params: [raw, condition] } as never);
@@ -610,11 +616,19 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // and the check below can decide.
             const at = txNonce;
             if ((await publicClient.getTransactionCount({ address: wallet.account.address })) === at) {
-              await serial(async () => {
-                if ((await publicClient.getTransactionCount({ address: wallet.account.address, blockTag: 'pending' })) !== at) return;
-                const h = await wallet.sendTransaction({ to: wallet.account.address, value: 0n, nonce: at });
-                await publicClient.waitForTransactionReceipt({ hash: h, timeout: 60_000 });
-              }).catch(() => {});
+              const burn = await Promise.resolve()
+                .then(() =>
+                  serial(async () => {
+                    // A later relay signed at this nonce owns it now: let its own settle decide.
+                    if (signedAt.get(at) !== txHash) return;
+                    if ((await publicClient.getTransactionCount({ address: wallet.account.address, blockTag: 'pending' })) !== at) return;
+                    signedAt.set(at, '0x');
+                    return wallet.sendTransaction({ to: wallet.account.address, value: 0n, nonce: at });
+                  }),
+                )
+                .catch(() => undefined);
+              // Waited for outside the queue, so a slow RPC never stalls other relays.
+              if (burn) await publicClient.waitForTransactionReceipt({ hash: burn, timeout: 60_000 }).catch(() => {});
             }
             const blockNumber = await publicClient.getBlockNumber();
             const [n, opNonce] = await Promise.all([

@@ -282,7 +282,6 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
   const keyWord = (slot: bigint, word: bigint) =>
     toHex(BigInt(keccak256(encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [slot, 0n]))) + word, { size: 32 });
   // EntryPoint v0.7 storage: deposits is mapping slot 0, nonceSequenceNumber[sender][key] is slot 1.
-  const depositWord = (sender: Address) => keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [sender, 0n]));
   const nonceWord = (sender: Address, key: bigint) =>
     keccak256(
       encodeAbiParameters(
@@ -332,7 +331,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // block a recovery reset: a thief must not be able to get the owner's
       // account refused.
       const signerSeed = deployed ? await word(op.sender, keyWord(slot, 1n)) : '0x';
-      if (!reset && (await banned(`${key}:${signerSeed}`, client))) throw new RpcError('rejected', NOT_SENT);
+      // Client bans never apply to the recovery key: someone sharing the
+      // owner's address must not be able to block any step of a restore.
+      if (!reset && (await banned(`${key}:${signerSeed}`, ...(slot === 0n ? [] : [client])))) throw new RpcError('rejected', NOT_SENT);
 
       const { baseFeePerGas } = await publicClient.getBlock();
       if (!baseFeePerGas || op.maxFeePerGas < baseFeePerGas) throw new RpcError('maxFeePerGas below base fee');
@@ -353,18 +354,21 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
         if (deposit < prefund) topUp = prefund - deposit;
       }
-      const rescueRequest = (value: bigint) =>
-        ({ address: RESCUE as Address, abi: rescueAbi, functionName: 'depositAndHandle', args: [PAYMASTER as Address, [packed], wallet.account.address], value }) as const;
-      let request: ReturnType<typeof rescueRequest> | { address: Address; abi: typeof entryPoint07Abi; functionName: 'handleOps'; args: readonly [readonly unknown[], Address] } =
-        op.paymaster
-          ? rescueRequest(topUp)
-          : ({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [[packed], wallet.account.address] } as const);
+      // QuantaRescue works out the paymaster's shortfall on chain and returns
+      // the rest of the value, so the deposit never has to be pinned and
+      // nobody can block a reset by nudging it.
+      const value = op.paymaster ? prefund : 0n;
+      const request = op.paymaster
+        ? ({ address: RESCUE as Address, abi: rescueAbi, functionName: 'depositAndHandle', args: [PAYMASTER as Address, prefund, [packed], wallet.account.address], value } as const)
+        : ({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'handleOps', args: [[packed], wallet.account.address] } as const);
       // The relayer pays the base fee at most twice over, whatever the op allows.
       const maxFeePerGas = op.maxFeePerGas > baseFeePerGas * 2n ? baseFeePerGas * 2n : op.maxFeePerGas;
 
       // Simulate before taking the account lock or queueing; junk never holds either.
       try {
-        await publicClient.simulateContract({ ...request, account: wallet.account } as never);
+        // Through QuantaRescue the EntryPoint's errors bubble up: decode them too.
+        const abi = [...request.abi, ...entryPoint07Abi.filter((x) => x.type === 'error')];
+        await publicClient.simulateContract({ ...request, abi, account: wallet.account } as never);
       } catch (e) {
         throw new RpcError(`simulation failed: ${revertReason(e)}`, -32500);
       }
@@ -393,24 +397,23 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       };
       await budget();
 
-      const payer = op.paymaster ? (PAYMASTER as Address) : op.sender;
       // What the transaction stays valid for: the whole signing key (root,
-      // seed, counter word) or, before deployment, the empty recovery slot; the
-      // lane's nonce; the deposit that pays; and for a paid reset every device
-      // slot, which the paymaster checks. If anything lands first that changes
-      // them, the sequencer drops ours without charging gas.
+      // seed, counter word) or, before deployment, the empty recovery slot, and
+      // the lane's nonce, read at one block. Only the signing key itself (or
+      // the recovery key) can change those, so nothing anyone else lands can
+      // break the condition. Deposits are not pinned: a third party can only
+      // raise them, and the account's own other lanes lowering one is the
+      // same accepted risk as moving its balance.
       const accountSlots = deployed ? [keyWord(slot, 0n), keyWord(slot, 1n), keyWord(slot, 2n)] : [keyWord(0n, 0n)];
-      if (op.paymaster) for (let i = 1n; i < 16n; i++) accountSlots.push(keyWord(i, 0n), keyWord(i, 2n));
       const pinNow = async () => {
-        const pinned: Record<Hex, Hex> = {};
-        for (const w of accountSlots) pinned[w] = await word(op.sender, w);
+        const blockNumber = await publicClient.getBlockNumber();
+        const at = (address: Address, w: Hex) =>
+          publicClient.getStorageAt({ address, slot: w, blockNumber }).then((v) => toHex(BigInt(v || '0x0'), { size: 32 }));
+        const words = await Promise.all(accountSlots.map((w) => at(op.sender, w)));
         return {
           knownAccounts: {
-            [op.sender]: pinned,
-            [entryPoint07Address]: {
-              [nonceWord(op.sender, slot)]: await word(entryPoint07Address, nonceWord(op.sender, slot)),
-              [depositWord(payer)]: await word(entryPoint07Address, depositWord(payer)),
-            },
+            [op.sender]: Object.fromEntries(accountSlots.map((w, i) => [w, words[i]])),
+            [entryPoint07Address]: { [nonceWord(op.sender, slot)]: await at(entryPoint07Address, nonceWord(op.sender, slot)) },
           },
         };
       };
@@ -418,6 +421,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // the lock, a change someone lands in reply is already in the pinned
       // values, so it can not break the send.
       if (inFlight.has(lock)) throw new RpcError('an operation for this account is already pending', NOT_SENT);
+      if (slot !== 0n && inFlight.has(`${key}:0`)) throw new RpcError('a recovery is in progress for this account', NOT_SENT);
       inFlight.add(lock);
       const gasFloor =
         op.verificationGasLimit + (op.callGasLimit * 64n) / 63n + (op.paymasterVerificationGasLimit ?? 0n) + (op.paymasterPostOpGasLimit ?? 0n) + TX_OVERHEAD;
@@ -432,16 +436,16 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           for (let attempt = 0; ; attempt++) {
             const condition = await pinNow();
             if (op.paymaster) {
-              const deposit = BigInt(condition.knownAccounts[entryPoint07Address][depositWord(payer)]);
+              // What QuantaRescue will add, for the daily budget.
+              const deposit = await publicClient.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'balanceOf', args: [PAYMASTER as Address] });
               topUp = deposit < prefund ? prefund - deposit : 0n;
-              request = rescueRequest(topUp);
             }
             const data = encodeFunctionData(request as never);
             let prepared;
             try {
               // Estimates gas again inside the queue, which catches state that
               // changed since the simulation before anything is signed.
-              prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, value: topUp, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
+              prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, value, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
             } catch {
               throw new RpcError('account state changed, try again', -32500);
             }
@@ -481,41 +485,43 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           inFlight.delete(lock);
           throw e;
         }
-        // Unclear: keep the account locked until the transaction settles or times out.
-        publicClient
-          .waitForTransactionReceipt({ hash: txHash, timeout: 120_000 })
-          .catch(() => {})
-          .finally(() => inFlight.delete(lock));
+        // Unclear: keep the account locked until the transaction settles or
+        // times out, and settle it like any other.
+        settle(120_000);
         throw e;
       }
 
       receipts.set(hash, txHash!);
       if (receipts.size > 1000) receipts.delete(receipts.keys().next().value!);
-      publicClient
-        .waitForTransactionReceipt({ hash: txHash! })
-        .then(async (r) => {
-          // A relayed transaction that reverted cost us gas: refuse that signing
-          // key and that client for a week (recovery resets excepted).
-          if (r.status !== 'success') {
-            // A reverted QuantaRescue call returned its value: give the budget back.
-            if (charged) {
-              const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
-              await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
-              await store.put(`topupacct:${day}:${key}`, 0);
-            }
-            if (reset) {
-              // Never ban anyone for a reset: a thief racing the owner can make
-              // it revert, and the owner's restore must still go through.
-              await store.put(`resetfail:${key}`, Date.now() + RESET_COOLDOWN_MS);
-            } else {
-              await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
-              await store.put(`ban:${client}`, Date.now() + BAN_MS);
-            }
-          }
-        })
-        .catch(() => {})
-        .finally(() => inFlight.delete(lock));
+      settle();
       return hash;
+
+      function settle(timeout?: number) {
+        publicClient
+          .waitForTransactionReceipt({ hash: txHash!, ...(timeout ? { timeout } : {}) })
+          .then(async (r) => {
+            // A relayed transaction that reverted cost us gas: refuse that signing
+            // key and that client for a week (recovery resets excepted).
+            if (r.status !== 'success') {
+              // A reverted QuantaRescue call returned its value: give the budget back.
+              if (charged) {
+                const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+                await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
+                await store.put(`topupacct:${day}:${key}`, 0);
+              }
+              if (reset) {
+                // Never ban anyone for a reset: a thief racing the owner can make
+                // it revert, and the owner's restore must still go through.
+                await store.put(`resetfail:${key}`, Date.now() + RESET_COOLDOWN_MS);
+              } else {
+                await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
+                if (slot !== 0n) await store.put(`ban:${client}`, Date.now() + BAN_MS);
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => inFlight.delete(lock));
+      }
     } catch (e) {
       if (e instanceof RpcError) throw e;
       console.error(short(e)); // details stay in the logs, never in the reply
@@ -603,7 +609,8 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
           // before it signs the next one, instead of having a signature refused.
           if (typeof p[0] !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(p[0])) throw new RpcError('bad address');
           // Optional second parameter: the nonce lane (0 is the recovery key's lock).
-          result = inFlight.has(p[1] === 0 ? `${p[0].toLowerCase()}:0` : p[0].toLowerCase());
+          // A device lane is also busy while a recovery operation is in flight.
+          result = inFlight.has(`${p[0].toLowerCase()}:0`) || (p[1] !== 0 && inFlight.has(p[0].toLowerCase()));
           break;
         case 'eth_getUserOperationReceipt':
           result = await receipt(p[0]);

@@ -371,8 +371,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // The daily budget is checked here and charged only once the sequencer
       // accepts the transaction (below, inside the queue), so racing sends that
       // are dropped on their conditions never use it up.
-      const chargeTopUp = async (spent: bigint) => {
-        await store.put(`topup:${day}`, (spent + topUp).toString());
+      // Re-reads the total at charge time: a refund may have landed while the
+      // send was in flight. Only storage calls between the read and the write.
+      const chargeTopUp = async () => {
+        const total = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
+        await store.put(`topup:${day}`, (total + topUp).toString());
         await store.put(`topupacct:${day}:${key}`, 1);
         return topUp;
       };
@@ -381,7 +384,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         if (!topUp) return;
         if (await store.get(`topupacct:${day}:${key}`)) throw new RpcError('recovery sponsorship for this account is used up for today; try again tomorrow', NOT_SENT);
         const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
-        if (spent + topUp > PAYMASTER_DAILY_TOPUP) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
+        // Never more than a quarter of what the relayer holds, so sponsorship
+        // can not leave it unable to relay anything else.
+        const float = await publicClient.getBalance({ address: wallet.account.address });
+        const cap = float / 4n < PAYMASTER_DAILY_TOPUP ? float / 4n : PAYMASTER_DAILY_TOPUP;
+        if (spent + topUp > cap) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
         return spent;
       };
       await budget();
@@ -452,14 +459,20 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               const text = String((e as Error).message);
               if ((code === -32003 || /condition not met/i.test(text)) && attempt < 2) continue;
               // Definite rejections: the transaction can not be in the pool.
-              if (code === -32003 || /condition not met|nonce too low|insufficient funds|max fee per gas less than block base fee|intrinsic gas too low/i.test(text)) {
+              if (/insufficient funds/i.test(text)) throw new RpcError('relayer is out of funds, try again later', NOT_SENT);
+              const status = (e as { status?: number; cause?: { status?: number } }).status ?? (e as { cause?: { status?: number } }).cause?.status;
+              if (
+                code === -32003 ||
+                (status !== undefined && status >= 400 && status < 500) ||
+                /condition not met|nonce too low|max fee per gas less than block base fee|intrinsic gas too low|exceeds the configured cap|tx fee/i.test(text)
+              ) {
                 throw new RpcError('account state changed, try again', -32500);
               }
               // Might have been accepted: charge the budget as if it was.
-              if (spent !== undefined) charged = await chargeTopUp(spent);
+              if (spent !== undefined) charged = await chargeTopUp();
               throw new RpcError('submitted, outcome not yet known', -32001);
             }
-            if (spent !== undefined) charged = await chargeTopUp(spent);
+            if (spent !== undefined) charged = await chargeTopUp();
             return;
           }
         });
@@ -488,6 +501,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             if (charged) {
               const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
               await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
+              await store.put(`topupacct:${day}:${key}`, 0);
             }
             if (reset) {
               // Never ban anyone for a reset: a thief racing the owner can make

@@ -9,11 +9,13 @@ interface IEntryPoint {
 }
 
 /// @title QuantaRescue
-/// @notice Funds an account's EntryPoint deposit and runs its operation in the
-///         same transaction. A thief holding a device can drain an account's
-///         balance every block to stop a recovery operation from paying its
-///         prefund; done atomically, there is no gap to drain. No owner, no
-///         state: if handleOps fails, everything reverts and the value returns.
+/// @notice Tops up an EntryPoint deposit and runs one operation in the same
+///         transaction. The relayer uses it for paid recovery resets: it
+///         deposits whatever QuantaPaymaster is short of the reset's prefund,
+///         so nobody can drain the paymaster beforehand to block a recovery,
+///         and what is left over stays in the paymaster, which nobody can
+///         withdraw from. No owner, no state: if handleOps fails, everything
+///         reverts and the value returns.
 contract QuantaRescue {
     IEntryPoint public immutable entryPoint;
 
@@ -23,9 +25,12 @@ contract QuantaRescue {
         entryPoint = entryPoint_;
     }
 
-    function depositAndHandle(PackedUserOperation[] calldata ops, address payable beneficiary) external payable {
+    function depositAndHandle(address payee, PackedUserOperation[] calldata ops, address payable beneficiary)
+        external
+        payable
+    {
         if (ops.length != 1) revert OneOperation();
-        entryPoint.depositTo{value: msg.value}(ops[0].sender);
+        if (msg.value != 0) entryPoint.depositTo{value: msg.value}(payee);
         entryPoint.handleOps(ops, beneficiary);
     }
 }

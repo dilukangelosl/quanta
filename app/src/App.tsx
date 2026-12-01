@@ -54,11 +54,24 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
-    let t = setTimeout(lock, IDLE_LOCK_MS);
-    const reset = () => (clearTimeout(t), (t = setTimeout(lock, IDLE_LOCK_MS)));
-    const events = ['pointerdown', 'keydown'] as const;
-    events.forEach((e) => window.addEventListener(e, reset));
-    return () => (clearTimeout(t), events.forEach((e) => window.removeEventListener(e, reset)));
+    // Wall clock, not a timer: timers pause while the device sleeps or the page
+    // is frozen, and the wallet must still lock 15 minutes after last use.
+    let last = Date.now();
+    const touch = () => void (last = Date.now());
+    const check = () => Date.now() - last > IDLE_LOCK_MS && lock();
+    const hide = (e: PageTransitionEvent) => e.persisted && lock(); // never keep a session in the back/forward cache
+    const t = setInterval(check, 5000);
+    const active = ['pointerdown', 'keydown'] as const;
+    const wake = ['visibilitychange', 'focus', 'pageshow'] as const;
+    active.forEach((e) => window.addEventListener(e, touch));
+    wake.forEach((e) => window.addEventListener(e, check));
+    window.addEventListener('pagehide', hide);
+    return () => {
+      clearInterval(t);
+      active.forEach((e) => window.removeEventListener(e, touch));
+      wake.forEach((e) => window.removeEventListener(e, check));
+      window.removeEventListener('pagehide', hide);
+    };
   }, [session, lock]);
 
   const back = () => W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
@@ -579,6 +592,7 @@ function Home(props: {
 }) {
   const { session, status, syncError } = props;
   const [bal, setBal] = useState<bigint | null>(null);
+  const [dep, setDep] = useState(0n);
   const [acts, setActs] = useState<W.Activity[]>([]);
   const [devs, setDevs] = useState<W.Device[]>([]);
   const [copied, setCopied] = useState(false);
@@ -594,7 +608,7 @@ function Home(props: {
       W.balance(session.address).catch(() => null),
       W.devices(session.address).catch(() => null),
     ]);
-    if (b !== null) setBal(b);
+    if (b !== null) (setBal(b.native), setDep(b.deposit));
     if (d !== null) setDevs(d);
     setDevUnverified(d === null);
     await W.reconcile(session).catch(() => {});
@@ -675,6 +689,7 @@ function Home(props: {
         <p className="balance">
           {bal === null ? '…' : fmt(bal)} <span>APE</span>
         </p>
+        {dep > 0n && <p className="muted small">Plus {fmt(dep)} APE held for network fees</p>}
         <button className="address" onClick={copy} title="Copy address">
           <code>{session.address}</code>
           <span>{copied ? 'Copied' : 'Copy'}</span>

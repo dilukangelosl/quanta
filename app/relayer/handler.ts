@@ -56,6 +56,11 @@ const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
 const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
 const MAX_CALLDATA_BYTES = 8 * 1024;
+/** QuantaFactory v5.1 was deployed at this block; no account predates it. */
+const FACTORY_BLOCK = 56_401_036n;
+/** About a week of ApeChain blocks (one a second or so). */
+const ESTABLISHED_BLOCKS = 600_000n;
+const LOG_CHUNK = 400_000n;
 /** Refused before anything was broadcast: the wallet may safely build a new operation. */
 const NOT_SENT = -32500;
 /** Log the gist of an error only: viem's full messages carry request bodies with signed operations. */
@@ -292,6 +297,26 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
     );
   const word = async (address: Address, slot: Hex) => toHex(BigInt((await publicClient.getStorageAt({ address, slot })) || '0x0'), { size: 32 });
 
+  /**
+   * Whether the account's recovery key was first set at least a week ago,
+   * from its first KeySet event for slot 0. Cached once established.
+   */
+  async function established(account: Address) {
+    const k = `born:${account.toLowerCase()}`;
+    if (await store.get<boolean>(k)) return true;
+    const latest = await publicClient.getBlockNumber();
+    const cutoff = latest - ESTABLISHED_BLOCKS;
+    for (let from = FACTORY_BLOCK; from <= cutoff; from += LOG_CHUNK) {
+      const to = from + LOG_CHUNK - 1n < cutoff ? from + LOG_CHUNK - 1n : cutoff;
+      const logs = await publicClient.getContractEvents({ address: account, abi: accountAbi, eventName: 'KeySet', args: { slot: 0n }, fromBlock: from, toBlock: to });
+      if (logs.length) {
+        await store.put(k, true);
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function banned(...ids: string[]) {
     for (const id of ids) if (((await store.get<number>(`ban:${id}`)) ?? 0) > Date.now()) return true;
     return false;
@@ -398,7 +423,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         // Never more than a quarter of what the relayer holds, so sponsorship
         // can not leave it unable to relay anything else.
         const float = await publicClient.getBalance({ address: wallet.account.address });
-        const cap = float / 4n < PAYMASTER_DAILY_TOPUP ? float / 4n : PAYMASTER_DAILY_TOPUP;
+        const full = float / 4n < PAYMASTER_DAILY_TOPUP ? float / 4n : PAYMASTER_DAILY_TOPUP;
+        // Accounts younger than a week may only use the first half of the
+        // day's budget, so throwaway accounts can not use up what established
+        // ones rely on.
+        const cap = (await established(op.sender)) ? full : full / 2n;
         if (spent >= cap || spent + topUp > cap) throw new RpcError('recovery sponsorship is used up for today; try again tomorrow', NOT_SENT);
         return spent;
       };
@@ -508,9 +537,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         publicClient
           .waitForTransactionReceipt({ hash: txHash!, ...(timeout ? { timeout } : {}) })
           .then(async (r) => {
-            // A recovery key operation that landed means the owner is restoring:
-            // lift any client ban a thief may have provoked on their network.
-            if (r.status === 'success' && slot === 0n && deployed) await store.put(`ban:${client}`, 0);
+            // The owner's recovery reset landed: lift a client ban this same
+            // account's thief provoked on their network, and no other.
+            if (r.status === 'success' && reset && (await store.get<string>(`banby:${client}`)) === key) await store.put(`ban:${client}`, 0);
             // Paid reset landed: charge what QuantaRescue really added, not the
             // prediction, by comparing the paymaster's deposit across the block.
             if (r.status === 'success' && op.paymaster) {
@@ -522,7 +551,9 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               // Another transaction in the same block can move the deposit too:
               // never count less than nothing or more than one prefund.
               let added = deposited ? deposited.args.totalDeposit - (await at(r.blockNumber - 1n)) : 0n;
-              if (added < 0n) added = 0n;
+              // Never book less than predicted: an earlier transaction in the
+              // block can hide what was really added.
+              if (added < (charged ?? 0n)) added = charged ?? 0n;
               if (added > prefund) added = prefund;
               if (added !== (charged ?? 0n)) {
                 const total = BigInt((await store.get<string>(`topup:${day}`)) ?? '0') + added - (charged ?? 0n);
@@ -545,7 +576,10 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
                 await store.put(`resetfail:${resetKind}:${key}`, Date.now() + RESET_COOLDOWN_MS);
               } else {
                 await store.put(`ban:${key}:${signerSeed}`, Date.now() + BAN_MS);
-                if (slot !== 0n) await store.put(`ban:${client}`, Date.now() + BAN_MS);
+                if (slot !== 0n) {
+                  await store.put(`ban:${client}`, Date.now() + BAN_MS);
+                  await store.put(`banby:${client}`, key);
+                }
               }
             }
           })

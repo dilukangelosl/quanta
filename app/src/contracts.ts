@@ -20,6 +20,7 @@ export const accountAbi = parseAbi([
   'struct Call { address target; uint256 value; bytes data; }',
   'struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }',
   'function executeUserOp(PackedUserOperation userOp, bytes32 userOpHash)',
+  'event KeySet(uint256 indexed slot, bytes32 root, bytes32 pkSeed, uint8 height, uint40 activeAfter)',
   'function addKey(uint256 slot, bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight)',
   'function rotateKey(bytes32 newRoot, bytes32 newPkSeed, uint8 newHeight)',
   'function removeKey(uint256 slot)',

@@ -563,6 +563,8 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       function settle(timeout = 180_000) {
         receipt(timeout)
           .then(async (r) => {
+            // A receipt for a transaction that replaced ours is not ours.
+            if (r.transactionHash.toLowerCase() !== txHash!.toLowerCase()) throw new Error('replaced');
             // The owner's recovery reset landed: lift a client ban this same
             // account's thief provoked on their network, and no other.
             if (r.status === 'success' && reset && (await store.get<string>(`banby:${client}`)) === key) await store.put(`ban:${client}`, 0);
@@ -603,6 +605,17 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
             // run and never will. Only then undo its charge. Any read error
             // leaves the charge in place.
             if (txNonce === undefined || charged === undefined) return;
+            // Still at that nonce (nothing else sent since): use it up with an
+            // empty transfer, so the unclear transaction can never land later
+            // and the check below can decide.
+            const at = txNonce;
+            if ((await publicClient.getTransactionCount({ address: wallet.account.address })) === at) {
+              await serial(async () => {
+                if ((await publicClient.getTransactionCount({ address: wallet.account.address, blockTag: 'pending' })) !== at) return;
+                const h = await wallet.sendTransaction({ to: wallet.account.address, value: 0n, nonce: at });
+                await publicClient.waitForTransactionReceipt({ hash: h, timeout: 60_000 });
+              }).catch(() => {});
+            }
             const blockNumber = await publicClient.getBlockNumber();
             const [n, opNonce] = await Promise.all([
               publicClient.getTransactionCount({ address: wallet.account.address, blockNumber }),
@@ -616,10 +629,11 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
 
       async function refund() {
         if (charged === undefined) return;
+        const amount = charged;
+        charged = undefined; // first, so a failed write can never refund twice
         const spent = BigInt((await store.get<string>(`topup:${day}`)) ?? '0');
-        await store.put(`topup:${day}`, (spent > charged ? spent - charged : 0n).toString());
+        await store.put(`topup:${day}`, (spent > amount ? spent - amount : 0n).toString());
         await store.put(`topupacct:${day}:${key}`, 0);
-        charged = undefined;
       }
     } catch (e) {
       if (e instanceof RpcError) throw e;

@@ -975,13 +975,19 @@ function record(a: Activity) {
       // the user was told was not sent (or not confirmed) that turns out
       // landed always raises the surprise, whichever write comes last.
       const cur = list[i];
+      const final = (x: Activity) => x.status === 'success' || x.status === 'failed';
       const told = cur.status === 'refused' || (cur.status === 'unknown' && !cur.shown);
-      if (a.status === 'refused' && (cur.status === 'success' || cur.status === 'failed')) {
-        a = { ...cur, surprise: cur.status === 'success' && !cur.shown };
+      let next = a;
+      if (final(cur) && !final(a)) {
+        // A landed record is final: a write built from an older read never
+        // downgrades it; a refusal arriving late only raises the warning.
+        next = a.status === 'refused' ? { ...cur, surprise: cur.surprise || (cur.status === 'success' && !cur.shown) } : cur;
       } else if (a.status === 'success' && told) {
-        a = { ...a, surprise: true };
+        next = { ...a, surprise: true };
       }
-      list[i] = a;
+      // The warning is sticky: only the explicit "shown" step clears it.
+      if (cur.surprise && !a.shown) next = { ...next, surprise: true };
+      list[i] = next;
     } else list.unshift(a);
     await kvSet('activity', list.slice(0, 100));
   });
@@ -996,7 +1002,8 @@ function friendly(e: unknown): Error {
   if (/AA3\d|paymaster/i.test(text)) return new Error('PAYMASTER: the free recovery reset is not available right now.');
   if (text.includes('already pending')) return new Error('Wait for your previous transaction to confirm.');
   if (/rate limited/.test(text)) return new Error('Too many requests. Wait a minute and try again.');
-  if (/used up for today/.test(text)) return new Error('PAYMASTER: the free recovery reset is used up for today.');
+  // Temporary: never a reason to fund an account a thief may still sweep.
+  if (/used up for today/.test(text)) return new Error('The free recovery reset is busy today. Try again later; do not send APE to this account while a lost device is still on it.');
   if (/recent recovery reset/.test(text)) return new Error('A recovery reset failed recently. Try again in an hour.');
   // Never show text from the relayer or an RPC: it could be crafted to mislead.
   return new Error('The network could not take this transaction. Try again in a few minutes.');
@@ -1080,7 +1087,7 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
   // before signing anything else, so nobody pays twice on a wrong answer.
   const surprise = (await activity()).find((a) => a.surprise);
   if (surprise) {
-    await record({ ...surprise, surprise: false });
+    await record({ ...surprise, surprise: false, shown: true });
     throw new Error('An earlier transaction may have gone through after all. Check Activity before sending again.');
   }
   calls = calls.map((c) => (c.to === '0x' ? { ...c, to: session.address } : c));
@@ -1180,7 +1187,27 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
     // review was open.
     await refuseSurprise(op.nonce);
     const list = await activity();
-    if (list.some((x) => x.userOpHash === userOpHash)) throw new Error('This transaction was already submitted. Check Activity.');
+    // The same operation again (fees and gas often repeat exactly) may be
+    // signed afresh, at a new leaf, if the earlier attempt was refused, or is
+    // pending past the hold with its nonce still unused on both providers:
+    // the nonce lane lets at most one of them land.
+    const prior = list.find((x) => x.userOpHash === userOpHash);
+    if (prior) {
+      let retry = prior.status === 'refused';
+      if (!retry && prior.status === 'pending' && Date.now() - prior.time > PENDING_HOLD_MS) {
+        const lane = op.nonce >> 64n;
+        const seen = await Promise.all(
+          [publicClient, crossCheck].map((c) =>
+            c.readContract({ address: entryPoint07Address, abi: entryPoint07Abi, functionName: 'getNonce', args: [op.sender, lane] }),
+          ),
+        );
+        retry = seen.every((n) => n <= op.nonce);
+      }
+      if (!retry) throw new Error('This transaction was already submitted. Check Activity.');
+      const others = list.filter((x) => x.userOpHash !== userOpHash);
+      await kvSet('activity', [a, ...others].slice(0, 100));
+      return;
+    }
     await kvSet('activity', [a, ...list].slice(0, 100));
   });
   let signature: Hex;

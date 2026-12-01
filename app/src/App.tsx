@@ -8,6 +8,14 @@ import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
 const LINK_LISTEN_MS = 30 * 60_000; // an answered link lives 15 minutes past its last offer
 
 /** Our own messages as they are; anything from the network as a fixed string, never its text. */
+/** Run a flow that opens a session; if the wallet locked meanwhile, wipe the result and fail. */
+async function afterLock(fn: () => Promise<W.Session>) {
+  const gen = W.lockCount();
+  const s = await fn();
+  if (W.lockCount() !== gen) throw (W.wipe(s), new Error('The wallet was locked. Unlock it and try again.'));
+  return s;
+}
+
 const message = (e: unknown) =>
   e instanceof BaseError || !(e instanceof Error) ? 'The network did not answer as expected. Try again shortly.' : e.message;
 
@@ -37,16 +45,19 @@ export default function App() {
 
   const enter = useCallback(async (s: W.Session) => {
     const gen = W.lockCount();
+    let status: W.Status | null = null;
+    let error = '';
     try {
       const r = await W.sync(s);
       s = r.session;
-      setStatus(r.status);
-      setSyncError('');
+      status = r.status;
     } catch (e) {
-      setSyncError(message(e));
+      error = message(e);
     }
-    // Locked while unlocking or syncing: wipe what came back instead of showing it.
-    if (W.lockCount() !== gen) return W.lock(s);
+    // Locked while syncing: wipe only what came back; touch nothing else.
+    if (W.lockCount() !== gen) return W.wipe(s);
+    if (status) setStatus(status);
+    setSyncError(error);
     setSession(s);
     setView('home');
   }, []);
@@ -234,7 +245,7 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
   async function finish(pw: string) {
     setStep('busy');
     try {
-      onDone(await W.createWallet(words.join(' '), pw, expected));
+      onDone(await afterLock(() => W.createWallet(words.join(' '), pw, expected)));
     } catch (e) {
       setError(message(e));
       setStep('password');
@@ -321,7 +332,7 @@ function Restore({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: (
     setBusy(true);
     setError('');
     try {
-      onDone(await W.restoreWallet(phrase, pw, expected, allowNew));
+      onDone(await afterLock(() => W.restoreWallet(phrase, pw, expected, allowNew)));
     } catch (e) {
       setError(message(e));
       setUnactivated((e as { noAccount?: string }).noAccount ? { pw } : null);
@@ -457,7 +468,7 @@ function LinkThisDevice({ onDone, onBack }: { onDone: (s: W.Session) => void; on
 
   async function save() {
     try {
-      onDone(await W.saveLink(device!, offer!, pw, expected));
+      onDone(await afterLock(() => W.saveLink(device!, offer!, pw, expected)));
     } catch (err) {
       setError(message(err));
     }
@@ -547,10 +558,7 @@ function Unlock({ onDone, go }: { onDone: (s: W.Session) => void; go: (v: View) 
     setBusy(true);
     setError('');
     try {
-      const gen = W.lockCount();
-      const s = await W.unlock(pw);
-      if (W.lockCount() !== gen) return (W.lock(s), setBusy(false));
-      onDone(s);
+      onDone(await afterLock(() => W.unlock(pw)));
     } catch (err) {
       setError(message(err));
       setBusy(false);

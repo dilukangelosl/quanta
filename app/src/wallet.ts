@@ -315,7 +315,8 @@ async function seal(secret: Uint8Array, password: string, aad: Uint8Array<ArrayB
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await vaultKey(password, salt);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, new Uint8Array(secret));
+  const copy = new Uint8Array(secret);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, copy).finally(() => copy.fill(0));
   return { salt: b64(salt), iv: b64(iv), ct: b64(new Uint8Array(ct)) };
 }
 
@@ -914,7 +915,11 @@ export function lock(session?: Session | null) {
   locks++;
   void markClosed();
   for (const x of setupSecrets) (x.master.fill(0), x.tree.skSeed.fill(0));
-  if (!session) return;
+  if (session) wipe(session);
+}
+
+/** Zero one session's secrets and nothing else: for a result that arrived after a lock. */
+export function wipe(session: Session) {
   session.secret.fill(0);
   session.tree.skSeed.fill(0);
   session.setup?.master?.fill(0);
@@ -1422,13 +1427,16 @@ async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
   // wallet down here costs no recovery leaf.
   const wc = createWalletClient({ chain: apeChain, transport: custom(eth) });
   let from: Address;
+  let chain: number;
   try {
     [from] = await wc.requestAddresses();
     if ((await wc.getChainId()) !== apeChain.id) await wc.switchChain({ id: apeChain.id }).catch(() => wc.addChain({ chain: apeChain }));
+    chain = await wc.getChainId();
   } catch {
+    // Never show the other wallet's own text: it is not ours to vouch for.
     throw new Error('Your other wallet did not connect. Nothing was signed.');
   }
-  if (!from || (await wc.getChainId()) !== apeChain.id) throw new Error('Switch your other wallet to ApeChain, then try again. Nothing was signed.');
+  if (!from || chain !== apeChain.id) throw new Error('Switch your other wallet to ApeChain, then try again. Nothing was signed.');
   const requiredOf = (op: UserOperation<'0.7'>) => (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
   const sender: Sender = async (op) => {
     const required = requiredOf(op);
@@ -1568,7 +1576,7 @@ export async function rotate(session: Session): Promise<Session> {
   await update(session, (s) => ((s.epoch = epoch), (s.leaves = b64(t.leaves))));
   session.tree.skSeed.fill(0);
   // Locked while this ran: never hand back a live key to a locked app.
-  if (locks !== gen) throw (t.tree.skSeed.fill(0), locked());
+  if (locks !== gen) throw (t.tree.skSeed.fill(0), new Error('Your key was rotated, and the wallet locked meanwhile. Unlock to continue; do not rotate again.'));
   return { ...session, epoch, tree: t.tree };
 }
 

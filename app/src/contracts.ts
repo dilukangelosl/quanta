@@ -5,7 +5,7 @@ import { ACCOUNT_INIT_CODE } from './accountInitCode.ts';
 /** QuantaFactory on ApeChain, deployed by script/Deploy.s.sol. */
 export const FACTORY = '0xfFf139c0686507b29070c40629B8b4811E839096' as const;
 /** QuantaPaymaster: pays for a recovery key's resetDevices, once per account every 30 days. */
-export const PAYMASTER = '0xA9b59bf721eBdbB6Bf03Afb3eaCe8b97e664a68f' as const;
+export const PAYMASTER = '0xc5720424E9EeB5bA0ac73d1CC12ae60C3445d3A3' as const;
 /** QuantaRescue v5.1, superseded by QuantaPaymaster. */
 export const RESCUE = '0x1Ab3BDAa96DEb8dC8109141Ad785b9DE3151c673' as const;
 /** keccak256 of the runtime code of every account this factory deploys. */

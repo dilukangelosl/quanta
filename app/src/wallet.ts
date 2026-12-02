@@ -620,12 +620,14 @@ async function liveHandoff(): Promise<Handoff | null> {
  * address any more, or once its wallet is on every supported chain. Runs at
  * load, unlock, link and setup, so the week is kept without visiting Welcome.
  */
-async function sweepHandoff() {
-  const h = await kvGet<Handoff>(HANDOFF);
-  if (!h) return;
-  const held = await Promise.all(CHAINS.map((c) => kvGet<Stored>(`wallet:${c.id}`)));
-  const ours = held.filter((w) => w && same(w.address, h.address));
-  if (h.expires < Date.now() || ours.length === 0 || ours.length === CHAINS.length) await tx('kv', 'readwrite', (st) => st.delete(HANDOFF));
+function sweepHandoff() {
+  return withSigner(async () => {
+    const h = await kvGet<Handoff>(HANDOFF);
+    if (!h) return;
+    const held = await Promise.all(CHAINS.map((c) => kvGet<Stored>(`wallet:${c.id}`)));
+    const ours = held.filter((w) => w && same(w.address, h.address));
+    if (h.expires < Date.now() || ours.length === 0 || ours.length === CHAINS.length) await tx('kv', 'readwrite', (st) => st.delete(HANDOFF));
+  });
 }
 
 /** Can this wallet be added on this chain with the password alone? */
@@ -690,7 +692,9 @@ async function createOn(c: Net, master: Uint8Array, password: string, rec0: { le
     const key = `wallet:${c.id}`;
     const floorKeyC = `${c.id}:${id.address.toLowerCase()}:${bytesToHex(rec0.tree.pkSeed).toLowerCase()}`;
     await withSigner(async () => {
-      if ((await kvGet(key)) !== undefined) return;
+      if (locks !== gen || (await kvGet(key)) !== undefined) return;
+      // An older version may have written its unmigrated ApeChain wallet since.
+      if (c.id === CHAINS[0].id && (await kvGet('wallet')) !== undefined) return;
       const f = ((await tx('floor', 'readonly', (st) => st.get(floorKeyC))) as number | undefined) ?? 0;
       if (leaf > f) await tx('floor', 'readwrite', (st) => st.put(leaf, floorKeyC));
       await kvSet(`activity:${c.id}`, []);
@@ -762,6 +766,8 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   if (restore) {
     let next = 0;
     const exists = await deployedAgreed(address);
+    // Adding with the password only ever sets up a chain the account is not on yet.
+    if (exists && mustBe) throw new WalletError(`This wallet is already in use on ${NET.name}. Link this browser from a device set up there instead.`);
     // A mistyped word can still pass the checksum and lead to a different,
     // empty account. Restoring one that was never activated needs a yes.
     // The same address as this wallet on another chain proves the words are right.
@@ -834,7 +840,8 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   if (!restore && !legacy) {
     for (const c of CHAINS) {
       if (c.id === NET.id || locks !== gen) continue;
-      await createOn(c, master, password, rec0, { address, recovery }, gen);
+      // Best effort: this chain is already saved, and any other chain can still be added later.
+      await createOn(c, master, password, rec0, { address, recovery }, gen).catch(() => {});
     }
   }
   // Keep the phrase sealed for adding this wallet on the other chains, never
@@ -842,7 +849,8 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   // handoff that already exists for this address.
   if (!legacy) {
     const h = await kvGet<Handoff>(HANDOFF);
-    if ((!h || !same(h.address, address)) && locks === gen) {
+    const everywhere = (await Promise.all(CHAINS.map((c) => kvGet<Stored>(`wallet:${c.id}`)))).every((w) => w && same(w.address, address));
+    if (!everywhere && (!h || !same(h.address, address)) && locks === gen) {
       const vault = await seal(master, password, handoffAad(address));
       // A lock while sealing wipes the phrase first: store nothing then.
       if (locks === gen) await kvSet(HANDOFF, { address, vault, expires: Date.now() + HANDOFF_MS } satisfies Handoff);

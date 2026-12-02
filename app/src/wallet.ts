@@ -63,7 +63,8 @@ const SEND_LIMIT = (1 << HEIGHT) - RESERVE;
 // A restore signs with the recovery tree at a uniformly random leaf above
 // nextLeaf + margin. The margin covers operations still in flight from
 // before; the randomness makes two uncoordinated restores pick different
-// leaves (about 1 in 340 for a pair within the 1,024 leaf window, two signatures each).
+// leaves (about 1 in 340 for a pair within the 1,024 leaf window, two signatures each;
+// about 1 in 85 within the 256 leaf window the shared first recovery key gets per chain).
 // The last step of a restore rotates the recovery key away.
 const RESTORE_MARGIN = 32;
 // A restore picks its first leaf from a window of this size above the
@@ -176,6 +177,8 @@ interface Stored {
   recovery: DeviceKey;
   vault: Sealed; // this device's secret
   setup?: Setup;
+  /** Made before multi chain: its first recovery key is ApeChain's own, and the wallet lives only there. */
+  legacy?: boolean;
 }
 
 export interface Activity {
@@ -205,6 +208,8 @@ export interface Session {
   recovery: DeviceKey;
   /** Ciphertext of this device's vault: identifies the stored wallet across tabs. */
   vaultId: string;
+  /** See Stored.legacy. */
+  legacy?: boolean;
   /** The phrase and its tree are only decrypted inside finishSetup, never at unlock. */
   setup?: { master?: Uint8Array; tree?: KeyTree; epoch: number; leaf: number; restore: boolean; chainNext: number; pkSeed: Hex; next: Hex[] };
 }
@@ -236,9 +241,19 @@ const normalize = (m: string) => m.trim().toLowerCase().split(/\s+/).join(' ');
  * of its leaves (PART0). Every later recovery key is bound to one chain again.
  */
 const isShared = (epoch: number, height: number) => epoch === 0 && height === RECOVERY_HEIGHT;
-const keyId = (epoch: number, height = HEIGHT): KeyId => ({ chainId: isShared(epoch, height) ? SHARED_RECOVERY_DOMAIN : NET.id, factory: FACTORY, epoch, height });
+// Legacy: wallets made before multi chain derived the first recovery key
+// under ApeChain's id like every other key. They exist only on ApeChain, so
+// that key never signs anywhere else and keeps its whole tree.
+const keyId = (epoch: number, height = HEIGHT, legacy = false): KeyId => ({
+  chainId: isShared(epoch, height) && !legacy ? SHARED_RECOVERY_DOMAIN : NET.id,
+  factory: FACTORY,
+  epoch,
+  height,
+});
+/** Does this recovery epoch sign inside this chain's share of the shared key? */
+const inShare = (epoch: number, legacy = false) => epoch === 0 && !legacy;
 /** Leaf offset for signing with a recovery tree of this epoch on this chain. */
-const recBase = (epoch: number) => (epoch === 0 ? PART0 : 0);
+const recBase = (epoch: number, legacy = false) => (inShare(epoch, legacy) ? PART0 : 0);
 const pub = (t: KeyTree): DeviceKey => ({ root: bytesToHex(t.root), pkSeed: bytesToHex(t.pkSeed), height: t.height });
 const randomBelow = (n: number) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 // The custom header makes any cross site request need a preflight, which the API refuses.
@@ -282,14 +297,17 @@ const ACTIVITY = `activity:${NET.id}`;
 /**
  * Wallets from before multi chain were ApeChain only and stored without a
  * chain id. Move the wallet, its activity and every counter together, in one
- * transaction: a wallet moved without its counters could reuse keys.
+ * transaction: a wallet moved without its counters could reuse keys. Under
+ * the signer lock, which older versions take too, and the old counters are
+ * copied, not deleted, so a tab still running an older version keeps them.
  */
 let migrated: Promise<void> | undefined;
 function migrate() {
   return (migrated ??= (async () => {
     if (NET.id !== CHAINS[0].id) return;
     const d = await idb();
-    await new Promise<void>((resolve, reject) => {
+    // The lock taken directly: withSigner waits for this migration first.
+    await navigator.locks.request(SIGNER_LOCK, () => new Promise<void>((resolve, reject) => {
       const t = d.transaction(['kv', 'floor'], 'readwrite', { durability: 'strict' });
       const kv = t.objectStore('kv');
       const floor = t.objectStore('floor');
@@ -299,7 +317,7 @@ function migrate() {
         const fresh = kv.get(WALLET);
         fresh.onsuccess = () => {
           if (fresh.result !== undefined) return; // never overwrite a wallet already moved or made here
-          kv.put(old.result, WALLET);
+          kv.put({ ...(old.result as Stored), legacy: true }, WALLET);
           kv.delete('wallet');
           const acts = kv.get('activity');
           acts.onsuccess = () => {
@@ -316,7 +334,6 @@ function migrate() {
               const v = c.value as number;
               const prev = floor.get(key);
               prev.onsuccess = () => void floor.put(Math.max(v, (prev.result as number | undefined) ?? 0), key);
-              c.delete();
             }
             c.continue();
           };
@@ -324,14 +341,14 @@ function migrate() {
       };
       t.oncomplete = () => resolve();
       t.onerror = t.onabort = () => reject(t.error ?? new WalletError('Storage failed'));
-    });
+    }));
   })());
 }
 const load = async () => (await migrate(), kvGet<Stored>(WALLET));
 
 /** Public seeds of the recovery tree at this epoch and the next 32. */
-function setupSeeds(master: Uint8Array, epoch: number) {
-  const seed = (e: number) => bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT)));
+function setupSeeds(master: Uint8Array, epoch: number, legacy = false) {
+  const seed = (e: number) => bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT, legacy)));
   return { pkSeed: seed(epoch), next: Array.from({ length: 32 }, (_, i) => seed(epoch + 1 + i)) };
 }
 const save = (s: Stored) => kvSet(WALLET, s);
@@ -342,7 +359,8 @@ export async function walletElsewhere(): Promise<{ address: Address; chain: Net 
   for (const c of CHAINS) {
     if (c.id === NET.id) continue;
     const w = await kvGet<Stored>(`wallet:${c.id}`);
-    if (w) return { address: w.address, chain: c };
+    // A legacy wallet's address is not this phrase's address anywhere else.
+    if (w && !w.legacy) return { address: w.address, chain: c };
   }
   return null;
 }
@@ -356,7 +374,10 @@ export async function persistStorage() {
   }
 }
 
-const withSigner = <T>(fn: () => Promise<T>) => navigator.locks.request('quanta-signer', fn) as Promise<T>;
+const SIGNER_LOCK = 'quanta-signer';
+// Migration first, outside the lock: anything that reads storage under the
+// lock then finds it already moved, and never waits on the lock it holds.
+const withSigner = <T>(fn: () => Promise<T>) => migrate().then(() => navigator.locks.request(SIGNER_LOCK, fn) as Promise<T>);
 
 /** Read, change and write the stored wallet under the signer lock, only if it is still ours. */
 function update(session: Session, change: (s: Stored) => void) {
@@ -461,8 +482,8 @@ async function keygen(secret: Uint8Array, id: KeyId): Promise<Uint8Array> {
   return out;
 }
 
-async function tree(secret: Uint8Array, epoch: number, height = HEIGHT) {
-  const id = keyId(epoch, height);
+async function tree(secret: Uint8Array, epoch: number, height = HEIGHT, legacy = false) {
+  const id = keyId(epoch, height, legacy);
   const leaves = await keygen(secret, id);
   // Leaves come from our own workers running the same code; spot checks catch a
   // broken worker, the chain root check in sync catches anything else.
@@ -476,8 +497,8 @@ export async function newDevice() {
 }
 export type NewDevice = Awaited<ReturnType<typeof newDevice>>;
 
-function findEpoch(secret: Uint8Array, onchainSeed: Hex, height: number) {
-  for (let e = 0; e < MAX_EPOCH_SEARCH; e++) if (same(bytesToHex(publicSeed(secret, keyId(e, height))), onchainSeed)) return e;
+function findEpoch(secret: Uint8Array, onchainSeed: Hex, height: number, legacy = false) {
+  for (let e = 0; e < MAX_EPOCH_SEARCH; e++) if (same(bytesToHex(publicSeed(secret, keyId(e, height, legacy))), onchainSeed)) return e;
   return -1;
 }
 
@@ -591,11 +612,25 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   const alive = () => {
     if (locks !== gen) throw locked();
   };
-  const rec0 = await tree(master, 0, RECOVERY_HEIGHT);
+  let rec0 = await tree(master, 0, RECOVERY_HEIGHT);
   alive();
   live(rec0.tree);
-  const recovery = pub(rec0.tree);
-  const address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
+  let recovery = pub(rec0.tree);
+  let address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
+  let legacy = false;
+  // A phrase from before multi chain: its account sits at the address of the
+  // ApeChain bound key. Restore that one when it is the one deployed.
+  if (restore && NET.id === CHAINS[0].id && !(await deployedAgreed(address))) {
+    const old = await tree(master, 0, RECOVERY_HEIGHT, true);
+    alive();
+    live(old.tree);
+    const oldRecovery = pub(old.tree);
+    const oldAddress = accountAddress(oldRecovery.root, oldRecovery.pkSeed, RECOVERY_HEIGHT);
+    if (await deployedAgreed(oldAddress)) {
+      rec0.tree.skSeed.fill(0);
+      (rec0 = old), (recovery = oldRecovery), (address = oldAddress), (legacy = true);
+    } else old.tree.skSeed.fill(0);
+  }
 
   let rec = rec0;
   let recEpoch = 0;
@@ -621,9 +656,9 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
       const [, otherSeed, otherNext] = await readKey(address, 0, crossCheck);
       if (!same(otherSeed, pkSeed) || otherNext !== nextLeaf) throw new WalletError('The two network providers disagree about this account. Try again later.');
       alive();
-      recEpoch = findEpoch(master, pkSeed, RECOVERY_HEIGHT);
+      recEpoch = findEpoch(master, pkSeed, RECOVERY_HEIGHT, legacy);
       if (recEpoch < 0) throw new WalletError('This recovery phrase does not control this account');
-      if (recEpoch !== 0) (rec = await tree(master, recEpoch, RECOVERY_HEIGHT)), alive(), live(rec.tree);
+      if (recEpoch !== 0) (rec = await tree(master, recEpoch, RECOVERY_HEIGHT, legacy)), alive(), live(rec.tree);
       if (!same(bytesToHex(rec.tree.root), root)) throw new WalletError('On chain recovery key does not match this phrase');
       next = nextLeaf;
     }
@@ -632,10 +667,11 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     // device that created it signs from leaf 0 upward: take a window of the
     // tree that creating never reaches.
     // The shared first recovery key signs only inside this chain's share.
-    const base = recBase(recEpoch);
-    const top = recEpoch === 0 ? PART0 + RECOVERY_PART : 1 << RECOVERY_HEIGHT;
-    const scale = recEpoch === 0 ? RECOVERY_PART / (1 << RECOVERY_HEIGHT) : 1;
-    if (exists && recEpoch === 0 && next !== 0 && (next < base || next > top)) throw new WalletError('This account\'s recovery key was used outside this chain\'s share. Restore is not safe; contact support.');
+    const shared = inShare(recEpoch, legacy);
+    const base = recBase(recEpoch, legacy);
+    const top = shared ? PART0 + RECOVERY_PART : 1 << RECOVERY_HEIGHT;
+    const scale = shared ? RECOVERY_PART / (1 << RECOVERY_HEIGHT) : 1;
+    if (exists && shared && next !== 0 && (next < base || next > top)) throw new WalletError('This account\'s recovery key was used outside this chain\'s share. Restore is not safe; contact support.');
     const lo = exists ? Math.max(next, base) + RESTORE_MARGIN : base + UNDEPLOYED_RESTORE_BASE * scale;
     // The reserve keeps leaves for a restore that has removed every device; a
     // restore that starts with none left may use it.
@@ -649,10 +685,11 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   const device = await newDevice();
   const id = { address, recovery };
   // Public seeds, worked out before the phrase is wiped below.
-  const seeds = setupSeeds(master, recEpoch);
+  const seeds = setupSeeds(master, recEpoch, legacy);
   const stored: Stored = {
     v: 4,
     ...id,
+    ...(legacy ? { legacy } : {}),
     slot: 0,
     epoch: 0,
     leaves: b64(device.leaves),
@@ -683,6 +720,7 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     secret: device.secret,
     recovery,
     vaultId: stored.vault.ct,
+    legacy,
     setup: { epoch: recEpoch, leaf, restore, chainNext, ...seeds },
   };
 }
@@ -708,6 +746,8 @@ export interface LinkOffer {
   slot: number;
   recovery: DeviceKey;
   nonce: Hex;
+  /** The approving wallet is a legacy one (only affects what the app says, never a key). */
+  legacy?: boolean;
 }
 
 /**
@@ -773,6 +813,7 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
   const stored: Stored = {
     v: 4,
     ...id,
+    ...(offer.legacy === true ? { legacy: true } : {}),
     slot: offer.slot,
     epoch: 0,
     leaves: b64(device.leaves),
@@ -785,7 +826,7 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
   if (!before || !same(before, offer.address)) await kvSet(ACTIVITY, []);
   if (locks !== gen) throw (device.secret.fill(0), device.tree.skSeed.fill(0), savedButLocked());
   startHeartbeat();
-  return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
+  return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct, legacy: stored.legacy };
 }
 
 export interface PendingLink {
@@ -824,7 +865,7 @@ export async function approveLink(session: Session, link: PendingLink) {
   const slot = await freeSlot(session.address);
   if (slot === null) throw new WalletError('All 15 device slots are in use. Remove a device first.');
   await submit(await prepare(session, [selfCall('addKey', [BigInt(slot), key.root, key.pkSeed, HEIGHT])], 'device'), { kind: 'link' });
-  const offer: LinkOffer = { address: session.address, slot, recovery: session.recovery, nonce: newNonce() };
+  const offer: LinkOffer = { address: session.address, slot, recovery: session.recovery, nonce: newNonce(), ...(session.legacy ? { legacy: true } : {}) };
   const posted = await fetch(`${API}/api/pair/${id}`, { method: 'POST', headers: json, body: JSON.stringify(offer) }).catch(() => null);
   if (!posted?.ok) throw new WalletError('The device is registered but the link server did not take the offer. Remove it under Devices and try again.');
   return confirmCode(secret, offer.nonce, session.address, slot, key, session.recovery);
@@ -858,13 +899,14 @@ export async function unlock(password: string): Promise<Session> {
     secret,
     recovery: s.recovery,
     vaultId: s.vault.ct,
+    legacy: !!s.legacy,
   };
   if (s.setup) {
     let { pkSeed, next } = s.setup;
     if (!pkSeed || !next) {
       // Set up before v5.12: work out the public seeds once and store them.
       const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
-      ({ pkSeed, next } = setupSeeds(master, s.setup.epoch));
+      ({ pkSeed, next } = setupSeeds(master, s.setup.epoch, s.legacy));
       master.fill(0);
       await update(session, (x) => x.setup && ((x.setup.pkSeed = pkSeed), (x.setup.next = next)));
     }
@@ -891,7 +933,9 @@ async function skipAfterCrash(address: Address, deviceSeed: Hex | null, others: 
     const keys = (await tx('kv', 'readonly', (st) => st.getAllKeys())) as string[];
     let crashed = false;
     const held = new Set(((await navigator.locks.query()).held ?? []).map((l) => l.name));
-    for (const k of keys.filter((k) => String(k).startsWith(TAB_PREFIX))) {
+    // Markers from before multi chain (tab:<uuid>) belong to ApeChain.
+    const ours = (k: string) => k.startsWith(TAB_PREFIX) || (NET.id === CHAINS[0].id && /^tab:[^:]+$/.test(k));
+    for (const k of keys.filter((k) => ours(String(k)))) {
       if (!held.has(`quanta-${k}`)) {
         crashed = true;
         await tx('kv', 'readwrite', (st) => st.delete(k));
@@ -1091,7 +1135,7 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
   // Stay below a restore's margin too: someone can deploy the account around
   // our recovery key while refusing our activations, and a restore elsewhere
   // then starts at leaf 32.
-  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= recBase(session.setup!.epoch) + CREATE_LIMIT) {
+  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= recBase(session.setup!.epoch, session.legacy) + CREATE_LIMIT) {
     throw new WalletError('Too many activation attempts on this device. Restore with your recovery phrase instead.');
   }
 
@@ -1179,12 +1223,12 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
           throw new WalletError(signer === 'device' ? 'Only the keys reserved for rotation are left. Rotate your key first.' : 'Key tree exhausted');
         }
         // Checked again under the lock: two tabs or a crash bump can pass the early check.
-        if (signer === 'recovery' && !session.setup!.restore && n >= recBase(session.setup!.epoch) + CREATE_LIMIT) {
+        if (signer === 'recovery' && !session.setup!.restore && n >= recBase(session.setup!.epoch, session.legacy) + CREATE_LIMIT) {
           throw new WalletError('Too many activation attempts on this device. Restore with your recovery phrase instead.');
         }
         // The shared first recovery key: never a leaf outside this chain's
         // share, which another chain may sign with.
-        if (recovery && session.setup!.epoch === 0 && (n < PART0 || n >= PART0 + RECOVERY_PART)) {
+        if (recovery && inShare(session.setup!.epoch, session.legacy) && (n < PART0 || n >= PART0 + RECOVERY_PART)) {
           throw new WalletError('The recovery key would sign outside this chain\'s share. Nothing was signed.');
         }
         await raiseFloor(session.address, seed, n + 1); // on disk before the signature exists
@@ -1676,7 +1720,7 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
   if (locks !== gen) throw (master.fill(0), locked());
   let tree: KeyTree;
   try {
-    tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT), unb64(s.setup.leaves), 4);
+    tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, s.legacy), unb64(s.setup.leaves), 4);
   } catch (e) {
     throw (master.fill(0), e);
   }

@@ -1155,7 +1155,7 @@ function Home(props: {
       </Sheet>
       <ChainPicker open={picker} onClose={() => setPicker(false)} />
       <Sheet open={sheet === 'receive'} title="Receive" onClose={() => setSheet(null)}>
-        <ReceiveSheet address={session.address} />
+        <ReceiveSheet address={session.address} legacy={!!session.legacy} />
       </Sheet>
       <Sheet open={sheet === 'contacts'} title="Contacts" onClose={() => setSheet(null)}>
         <ContactsSheet contacts={book} canSend={active} onChange={refresh} onSend={(c) => open('send', c)} />
@@ -1188,7 +1188,7 @@ function Home(props: {
   );
 }
 
-function ReceiveSheet({ address }: { address: Address }) {
+function ReceiveSheet({ address, legacy }: { address: Address; legacy: boolean }) {
   const [copied, setCopied] = useState(false);
   const share = typeof navigator.share === 'function';
   return (
@@ -1212,7 +1212,12 @@ function ReceiveSheet({ address }: { address: Address }) {
           </button>
         )}
       </div>
-      <p className="muted small">Send only {SYM} and tokens on {W.NET.name} to this address. It is the same address on every chain Quanta supports, but each chain has to be set up separately.</p>
+      <p className="muted small">
+        Send only {SYM} and tokens on {W.NET.name} to this address.{' '}
+        {legacy
+          ? 'This wallet was made before Quanta supported more than one chain: use this address on ApeChain only.'
+          : 'It is the same address on every chain Quanta supports, but each chain has to be set up separately.'}
+      </p>
     </div>
   );
 }

@@ -98,3 +98,6 @@ export const netById = (id: number) => CHAINS.find((c) => c.id === id);
 export const SHARED_RECOVERY_DOMAIN = 0x7175616e7461;
 /** Leaves of the shared first recovery key each chain owns: chain n signs only in [n * PART, (n + 1) * PART). */
 export const RECOVERY_PART = 1024;
+
+// Every chain's share must fit inside the 4,096 leaf recovery tree.
+for (const c of CHAINS) if ((c.part + 1) * RECOVERY_PART > 4096 || CHAINS.some((o) => o !== c && o.part === c.part)) throw new Error('recovery shares overlap');

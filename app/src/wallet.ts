@@ -592,11 +592,61 @@ export function restoreWallet(mnemonic: string, password: string, expected: stri
 }
 
 async function setUp(mnemonic: string, password: string, restore: boolean, expected: string | null, allowNew = false): Promise<Session> {
-  const master = mnemonicToEntropy(normalize(mnemonic), wordlist);
+  return setUpMaster(mnemonicToEntropy(normalize(mnemonic), wordlist), password, restore, expected, allowNew);
+}
+
+// ---------- adding the wallet on another chain ----------
+//
+// The phrase is needed once per chain (only the recovery key can register a
+// device there). So it is not typed again, setup keeps it sealed with the
+// password, chain independent, until the wallet is on every supported chain
+// or for a week, whichever is first. That is the same exposure as a setup
+// waiting for its first activation: someone holding this device and the
+// password could open it.
+const HANDOFF = 'handoff';
+const HANDOFF_MS = 7 * 24 * 60 * 60_000;
+type Handoff = { address: Address; vault: Sealed; expires: number };
+const handoffAad = (address: Address) => new TextEncoder().encode(`quanta.v4|handoff|${address.toLowerCase()}`);
+
+async function liveHandoff(): Promise<Handoff | null> {
+  const h = await kvGet<Handoff>(HANDOFF);
+  if (!h) return null;
+  if (h.expires < Date.now()) return (await tx('kv', 'readwrite', (st) => st.delete(HANDOFF)), null);
+  return h;
+}
+
+/** Drop the sealed phrase once this wallet is on every supported chain. */
+async function pruneHandoff(address: Address) {
+  const h = await kvGet<Handoff>(HANDOFF);
+  if (!h || !same(h.address, address)) return;
+  for (const c of CHAINS) {
+    const w = c.id === NET.id ? await load() : await kvGet<Stored>(`wallet:${c.id}`);
+    if (!w || !same(w.address, address)) return;
+  }
+  await tx('kv', 'readwrite', (st) => st.delete(HANDOFF));
+}
+
+/** Can this wallet be added on this chain with the password alone? */
+export async function canAddWithPassword(address: Address) {
+  const h = await liveHandoff();
+  return !!h && same(h.address, address);
+}
+
+/** Add the wallet held on another chain to this one, from the sealed phrase. */
+export async function addWithPassword(password: string, expected: string | null) {
+  const h = await liveHandoff();
+  if (!h) throw new WalletError('Enter your recovery phrase to add this wallet here.');
+  const master = await open(h.vault, password, handoffAad(h.address));
+  // allowNew: the sealed phrase is the one this wallet was made from, so its
+  // address needs no "never activated" confirmation; it must still match.
+  return setUpMaster(master, password, true, expected, true, h.address);
+}
+
+async function setUpMaster(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew = false, mustBe?: Address): Promise<Session> {
   const held = new Set<KeyTree>();
   const gen = locks;
   try {
-    return await setUpFrom(master, password, restore, expected, allowNew, held, gen);
+    return await setUpFrom(master, password, restore, expected, allowNew, held, gen, mustBe);
   } finally {
     // Also when setup fails, stops to ask the user something, or was locked.
     master.fill(0);
@@ -605,7 +655,7 @@ async function setUp(mnemonic: string, password: string, restore: boolean, expec
   }
 }
 
-async function setUpFrom(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew: boolean, held: Set<KeyTree>, gen: number): Promise<Session> {
+async function setUpFrom(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew: boolean, held: Set<KeyTree>, gen: number, mustBe?: Address): Promise<Session> {
   // Registered so a lock wipes the phrase and these trees while setup runs.
   const live = (t: KeyTree) => (held.add(t), setupSecrets.add({ master, tree: t }), t);
   // A lock wipes the phrase mid flow: stop as locked, never as a wrong phrase.
@@ -642,6 +692,8 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
       (rec0 = old), (recovery = oldRecovery), (address = oldAddress), (legacy = true);
     } else old.tree.skSeed.fill(0);
   }
+
+  if (mustBe && !same(mustBe, address)) throw new WalletError('The saved phrase does not match this wallet. Enter your recovery phrase instead.');
 
   let rec = rec0;
   let recEpoch = 0;
@@ -717,6 +769,18 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   });
   // Same account again: keep its records, which still guard against paying twice.
   if (!before || !same(before, address)) await kvSet(ACTIVITY, []);
+  // Keep the phrase sealed for adding this wallet on the other chains, never
+  // for a legacy wallet (it lives on ApeChain only), and never extend a
+  // handoff that already exists for this address.
+  if (!legacy) {
+    const h = await kvGet<Handoff>(HANDOFF);
+    if ((!h || !same(h.address, address)) && locks === gen) {
+      const vault = await seal(master, password, handoffAad(address));
+      // A lock while sealing wipes the phrase first: store nothing then.
+      if (locks === gen) await kvSet(HANDOFF, { address, vault, expires: Date.now() + HANDOFF_MS } satisfies Handoff);
+    }
+    await pruneHandoff(address);
+  }
   // Sealed and stored: the plain phrase and the recovery tree's secret go now.
   master.fill(0);
   rec.tree.skSeed.fill(0);

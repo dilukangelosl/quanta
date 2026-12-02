@@ -119,7 +119,7 @@ export default function App() {
       </header>
       <main>
         {view === 'loading' && <p className="muted">Loading</p>}
-        {view === 'welcome' && <Welcome go={setView} />}
+        {view === 'welcome' && <Welcome go={setView} onDone={enter} />}
         {view === 'create' && <Create onDone={enter} onBack={back} />}
         {view === 'restore' && <Restore onDone={enter} onBack={back} />}
         {view === 'link' && <LinkThisDevice onDone={enter} onBack={back} />}
@@ -174,9 +174,31 @@ function Card({ title, children, aside }: { title?: string; children: ReactNode;
   );
 }
 
-function Welcome({ go }: { go: (v: View) => void }) {
+function Welcome({ go, onDone }: { go: (v: View) => void; onDone: (s: W.Session) => void }) {
   const [elsewhere, setElsewhere] = useState<Awaited<ReturnType<typeof W.walletElsewhere>>>(null);
-  useEffect(() => void W.walletElsewhere().then(setElsewhere), []);
+  const [quick, setQuick] = useState(false);
+  const [pw, setPw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    void W.walletElsewhere().then(async (e) => {
+      setElsewhere(e);
+      if (e) setQuick(await W.canAddWithPassword(e.address));
+    });
+  }, []);
+  async function addQuick(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const expected = await W.walletId();
+      onDone(await afterLock(() => W.addWithPassword(pw, expected)));
+    } catch (err) {
+      setError(message(err));
+      setBusy(false);
+    }
+  }
+  if (busy) return <Generating label={`Adding your wallet on ${W.NET.name}`} />;
   if (elsewhere)
     return (
       <Card title={`Add your wallet on ${W.NET.name}`}>
@@ -189,11 +211,28 @@ function Welcome({ go }: { go: (v: View) => void }) {
         </div>
         <p className="muted">
           It has the same address here, but each chain keeps its own list of devices, so {W.NET.name} needs its own
-          setup. Enter your recovery phrase once, or link this browser from a device already set up on {W.NET.name}.
+          setup.{' '}
+          {quick
+            ? 'Your phrase is still sealed on this device from setup, so your password is enough.'
+            : `Enter your recovery phrase once, or link this browser from a device already set up on ${W.NET.name}.`}
           Nothing changes on {elsewhere.chain.name}.
         </p>
+        {quick && (
+          <form onSubmit={addQuick}>
+            <label>
+              Your password
+              <input type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} autoFocus />
+            </label>
+            {error && <p className="error">{error}</p>}
+            <button type="submit" disabled={!pw}>
+              Add with password
+            </button>
+          </form>
+        )}
         <div className="stack">
-          <button onClick={() => go('restore')}>Set up with recovery phrase</button>
+          <button className={quick ? 'secondary' : ''} onClick={() => go('restore')}>
+            Set up with recovery phrase
+          </button>
           <button className="secondary" onClick={() => go('link')}>
             Link from another device
           </button>
@@ -301,7 +340,7 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
         <>
           <p className="muted">
             These 24 words recover your wallet if you lose every device. Write them on paper in order and keep them
-            offline. After setup this app forgets them, so the paper is the only copy.
+            offline. This device keeps them sealed with your password only until your wallet is on every network Quanta supports, for a week at most, so you can add it there with your password; after that the paper is the only copy.
           </p>
           <ol className="words">
             {words.map((w, i) => (
@@ -1034,7 +1073,7 @@ function Home(props: {
             {session.setup.restore
               ? 'One transaction signed with your recovery phrase registers this device, replaces the recovery key and removes every other device.'
               : `Add ${SYM} to your address (tap Receive), then activate. One transaction deploys your account and registers this device. A new account costs ${W.NET.activateHint} in fees.`}{' '}
-            After that this app forgets your recovery phrase.
+            After that the phrase stays sealed with your password only until this wallet is on every network, for a week at most.
           </p>
           <label>
             Password

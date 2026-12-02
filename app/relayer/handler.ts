@@ -1,4 +1,4 @@
-// Minimal ERC 4337 bundler for Quanta accounts on ApeChain.
+// Minimal ERC 4337 bundler for Quanta accounts, one instance per chain.
 //
 // No public bundler serves ApeChain yet, so the wallet ships its own. It speaks
 // the standard bundler JSON RPC subset that viem uses, which means swapping in
@@ -17,6 +17,7 @@ import {
   ContractFunctionRevertedError,
   createPublicClient,
   createWalletClient,
+  fallback,
   concat,
   decodeFunctionData,
   encodeAbiParameters,
@@ -32,7 +33,7 @@ import {
   type Hex,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { apeChain } from 'viem/chains';
+import { CHAINS, type Net } from '../src/chains.ts';
 import {
   entryPoint07Abi,
   entryPoint07Address,
@@ -56,14 +57,10 @@ const MAX_SIGNATURE_BYTES = 32 * (6 + 67 + 20);
 const BAN_MS = 7 * 24 * 60 * 60_000;
 const RESET_COOLDOWN_MS = 60 * 60_000; // after a recovery reset reverted on chain
 const MAX_CALLDATA_BYTES = 8 * 1024;
-/** About a week of ApeChain blocks (one a second or so). */
-const ESTABLISHED_BLOCKS = 600_000n;
 /** Refused before anything was broadcast: the wallet may safely build a new operation. */
 const NOT_SENT = -32500;
 /** Log the gist of an error only: viem's full messages carry request bodies with signed operations. */
 const short = (e: unknown) => String((e as { shortMessage?: string }).shortMessage ?? (e as Error).message ?? e).split('\n')[0].slice(0, 200);
-/** Most the relayer adds to the paymaster's deposit in a day. */
-const PAYMASTER_DAILY_TOPUP = 2_000_000_000_000_000_000n;
 // Room the handleOps transaction needs beyond the op's own limits: EntryPoint
 // bookkeeping, the 63/64 rule and the refund. Without it an op that burns its
 // whole call gas could run the outer transaction out of gas at our expense.
@@ -96,12 +93,17 @@ export function memoryStore(): RelayerStore {
   return { get: async (k) => m.get(k) as never, put: async (k, v) => void m.set(k, v) };
 }
 
-export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_URL?: string }, store: RelayerStore = memoryStore()) {
+export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_URL?: string }, store: RelayerStore = memoryStore(), net: Net = CHAINS[0]) {
   const key = env.RELAYER_PRIVATE_KEY;
   if (!key || !/^0x[0-9a-fA-F]{64}$/.test(key)) throw new Error('RELAYER_PRIVATE_KEY is not set');
-  const transport = http(env.APECHAIN_RPC_URL || apeChain.rpcUrls.default.http[0]);
-  const publicClient = createPublicClient({ chain: apeChain, transport });
-  const wallet = createWalletClient({ chain: apeChain, transport, account: privateKeyToAccount(key as Hex) });
+  const rpc = (net.id === CHAINS[0].id && env.APECHAIN_RPC_URL) || net.rpc;
+  const chain = net.viem;
+  /** About a week of blocks, and the most the relayer adds to the paymaster's deposit in a day. */
+  const ESTABLISHED_BLOCKS = net.week;
+  const PAYMASTER_DAILY_TOPUP = net.dailyTopUp;
+  const transport = net.relayRpcs ? fallback(net.relayRpcs.map((u) => http(u))) : http(rpc);
+  const publicClient = createPublicClient({ chain, transport });
+  const wallet = createWalletClient({ chain, transport, account: privateKeyToAccount(key as Hex) });
   const receipts = new Map<Hex, Hex>();
   // One operation per account at a time, held until its transaction is mined,
   // so no operation can change state that another was simulated against.
@@ -322,7 +324,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
 
   // Broadcast through a transport that never retries: a resend after a timeout
   // could turn an accepted transaction into an error we would misreport.
-  const sender = createPublicClient({ chain: apeChain, transport: http(env.APECHAIN_RPC_URL || apeChain.rpcUrls.default.http[0], { retryCount: 0 }) });
+  const sender = createPublicClient({ chain, transport: http(net.relayRpcs?.[0] ?? rpc, { retryCount: 0 }) });
 
   async function send(op: UserOperation<'0.7'>, client: string) {
     // Free checks first, so junk never costs an RPC call.
@@ -369,7 +371,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       // cap near the real price so nobody can inflate what the relayer fronts.
       if (op.paymaster && op.maxFeePerGas > (baseFeePerGas * 13n) / 10n) throw new RpcError('maxFeePerGas too high for a paid reset');
 
-      const hash = getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
+      const hash = getUserOperationHash({ chainId: chain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
       const packed = toPackedUserOperation(op);
       // A paid reset goes through QuantaRescue, which first deposits whatever
       // the paymaster is short of this operation's prefund, in the same
@@ -489,7 +491,8 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
               // Estimates gas again inside the queue, which catches state that
               // changed since the simulation before anything is signed.
               prepared = (await wallet.prepareTransactionRequest({ to: request.address, data, value, maxFeePerGas, maxPriorityFeePerGas: 0n } as never)) as { gas: bigint };
-            } catch {
+            } catch (e) {
+              console.error('prepare', short(e), String((e as { details?: string }).details ?? '').slice(0, 200));
               throw new RpcError('account state changed, try again', -32500);
             }
             if (prepared.gas < gasFloor) prepared.gas = gasFloor;
@@ -680,7 +683,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       abi: entryPoint07Abi,
       eventName: 'UserOperationEvent',
       args: { userOpHash: hash as Hex },
-      fromBlock: latest > 5_000n ? latest - 5_000n : 0n,
+      fromBlock: latest > (net.relayLogRange ?? net.lookback / 100n) ? latest - (net.relayLogRange ?? net.lookback / 100n) : 0n,
     });
     const txHash = logs[0]?.transactionHash ?? receipts.get(hash as Hex);
     if (!txHash) return null;
@@ -721,7 +724,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
         return `${r.data.errorName}(${(r.data.args ?? []).map(String).join(', ')})`;
       }
     }
-    console.error(short(e));
+    console.error(short(e), String((e as { details?: string }).details ?? '').slice(0, 200));
     return 'reverted';
   }
 
@@ -734,7 +737,7 @@ export function createRelayer(env: { RELAYER_PRIVATE_KEY?: string; APECHAIN_RPC_
       let result: unknown;
       switch (body?.method) {
         case 'eth_chainId':
-          result = toHex(apeChain.id);
+          result = toHex(chain.id);
           break;
         case 'eth_supportedEntryPoints':
           result = [entryPoint07Address];

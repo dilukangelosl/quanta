@@ -831,3 +831,33 @@ label.amount input {
     transition: none;
   }
 }
+
+button.chain {
+  width: auto;
+  margin: 6px 0 0;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+button.chain::after {
+  content: ' ▾';
+}
+
+.top button.chain {
+  margin: 0;
+}
+
+.row-tight {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.glyph {
+  font-size: 0.7rem;
+  font-weight: 800;
+}

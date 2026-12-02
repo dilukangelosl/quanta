@@ -34,7 +34,7 @@ import {
   type Address,
   type Hex,
 } from 'viem';
-import { apeChain } from 'viem/chains';
+import { CHAINS, RECOVERY_PART, SHARED_RECOVERY_DOMAIN, netById, type Net } from './chains.ts';
 import {
   createBundlerClient,
   entryPoint07Abi,
@@ -88,7 +88,25 @@ const MAX_OFFERS = 4;
 const MAX_EPOCH_SEARCH = 4096;
 const PBKDF2_ITERATIONS = 600_000;
 const API = import.meta.env.VITE_API_BASE || '';
-const LOOKBACK = 500_000n; // blocks scanned for a receipt, about three days on ApeChain
+/**
+ * The network this page runs on, fixed for the page's lifetime: switching
+ * chains reloads, so no flow in flight can ever mix two chains' state.
+ */
+export const NET: Net = (() => {
+  try {
+    return netById(Number(localStorage.getItem('quanta:chain'))) ?? CHAINS[0];
+  } catch {
+    return CHAINS[0];
+  }
+})();
+export function switchChain(id: number) {
+  if (!netById(id)) return;
+  localStorage.setItem('quanta:chain', String(id));
+  location.reload();
+}
+const LOOKBACK = NET.lookback;
+/** This chain's share of the shared first recovery key: [PART0, PART0 + RECOVERY_PART). */
+const PART0 = NET.part * RECOVERY_PART;
 const PENDING_HOLD_MS = 3 * 60_000;
 
 // Ceilings on what the relayer may ask for. Our own relayer stays well below
@@ -97,20 +115,20 @@ const MAX_PVG = 250_000n;
 const MAX_VGL_DEPLOYED = 400_000n;
 const MAX_VGL_WITH_DEPLOY = 2_600_000n;
 const MAX_CGL = 3_000_000n;
-// ApeChain's base fee has sat near 100 gwei; anything far above is a lying RPC.
-const MAX_FEE_PER_GAS = 500_000_000_000n;
+// Far above this chain's normal base fee; anything higher is a lying RPC.
+const MAX_FEE_PER_GAS = NET.maxFeePerGas;
 
 const EXECUTE = toFunctionSelector(
   'executeUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32)',
 );
 const CALLS = parseAbiParameters('(address target, uint256 value, bytes data)[]');
 
-export const publicClient = createPublicClient({ chain: apeChain, transport: http() });
+export const publicClient = createPublicClient({ chain: NET.viem, transport: http(NET.rpc) });
 /** An independent provider, consulted before anything irreversible (wiping the phrase). */
-const crossCheck = createPublicClient({ chain: apeChain, transport: http('https://apechain.drpc.org') });
+const crossCheck = createPublicClient({ chain: NET.viem, transport: http(NET.cross) });
 const bundler = createBundlerClient({
   client: publicClient,
-  transport: http(`${API}/api/relay`, { fetchOptions: { headers: { 'x-quanta': '1' } } }),
+  transport: http(`${API}/api/relay/${NET.id}`, { fetchOptions: { headers: { 'x-quanta': '1' } } }),
   userOperation: {
     // ApeChain's base fee barely moves and priority fees are ignored, so the
     // default 2x headroom only inflates the prefund the account must hold.
@@ -118,7 +136,7 @@ const bundler = createBundlerClient({
     async estimateFeesPerGas() {
       const [a, b] = (await Promise.all([publicClient.getBlock(), crossCheck.getBlock()])).map((x) => x.baseFeePerGas ?? 0n);
       const [lo, hi] = a < b ? [a, b] : [b, a];
-      if (hi > (lo * 3n) / 2n + 1_000_000_000n) throw new WalletError('The two network providers disagree about fees. Try again shortly.');
+      if (hi > (lo * 3n) / 2n + NET.feeSlack) throw new WalletError('The two network providers disagree about fees. Try again shortly.');
       // Bid from the higher one: the tolerance caps any overbid, and a low
       // liar can not leave a signed operation that never gets included.
       return { maxFeePerGas: (hi * 5n) / 4n, maxPriorityFeePerGas: 0n };
@@ -211,8 +229,16 @@ export class WalletError extends Error {}
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const normalize = (m: string) => m.trim().toLowerCase().split(/\s+/).join(' ');
-/** Key trees are bound to this chain, this factory and their height, see sdk KeyId. */
-const keyId = (epoch: number, height = HEIGHT): KeyId => ({ chainId: apeChain.id, factory: FACTORY, epoch, height });
+/**
+ * Key trees are bound to this chain, this factory and their height, see sdk
+ * KeyId. One exception: the first recovery key fixes the account address, so
+ * it is the same on every chain, and each chain signs only in its own share
+ * of its leaves (PART0). Every later recovery key is bound to one chain again.
+ */
+const isShared = (epoch: number, height: number) => epoch === 0 && height === RECOVERY_HEIGHT;
+const keyId = (epoch: number, height = HEIGHT): KeyId => ({ chainId: isShared(epoch, height) ? SHARED_RECOVERY_DOMAIN : NET.id, factory: FACTORY, epoch, height });
+/** Leaf offset for signing with a recovery tree of this epoch on this chain. */
+const recBase = (epoch: number) => (epoch === 0 ? PART0 : 0);
 const pub = (t: KeyTree): DeviceKey => ({ root: bytesToHex(t.root), pkSeed: bytesToHex(t.pkSeed), height: t.height });
 const randomBelow = (n: number) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 // The custom header makes any cross site request need a preflight, which the API refuses.
@@ -251,16 +277,75 @@ async function tx<T>(store: 'floor' | 'kv', mode: IDBTransactionMode, fn: (s: ID
 
 const kvGet = <T>(k: string) => tx('kv', 'readonly', (s) => s.get(k)) as Promise<T | undefined>;
 const kvSet = (k: string, v: unknown) => tx('kv', 'readwrite', (s) => s.put(v, k));
-const load = () => kvGet<Stored>('wallet');
+const WALLET = `wallet:${NET.id}`;
+const ACTIVITY = `activity:${NET.id}`;
+/**
+ * Wallets from before multi chain were ApeChain only and stored without a
+ * chain id. Move the wallet, its activity and every counter together, in one
+ * transaction: a wallet moved without its counters could reuse keys.
+ */
+let migrated: Promise<void> | undefined;
+function migrate() {
+  return (migrated ??= (async () => {
+    if (NET.id !== CHAINS[0].id) return;
+    const d = await idb();
+    await new Promise<void>((resolve, reject) => {
+      const t = d.transaction(['kv', 'floor'], 'readwrite', { durability: 'strict' });
+      const kv = t.objectStore('kv');
+      const floor = t.objectStore('floor');
+      const old = kv.get('wallet');
+      old.onsuccess = () => {
+        if (old.result === undefined) return;
+        const fresh = kv.get(WALLET);
+        fresh.onsuccess = () => {
+          if (fresh.result !== undefined) return; // never overwrite a wallet already moved or made here
+          kv.put(old.result, WALLET);
+          kv.delete('wallet');
+          const acts = kv.get('activity');
+          acts.onsuccess = () => {
+            if (acts.result !== undefined) kv.put(acts.result, ACTIVITY);
+            kv.delete('activity');
+          };
+          const cur = floor.openCursor();
+          cur.onsuccess = () => {
+            const c = cur.result;
+            if (!c) return;
+            const k = String(c.key);
+            if (k.startsWith('0x')) {
+              const key = `${NET.id}:${k}`;
+              const v = c.value as number;
+              const prev = floor.get(key);
+              prev.onsuccess = () => void floor.put(Math.max(v, (prev.result as number | undefined) ?? 0), key);
+              c.delete();
+            }
+            c.continue();
+          };
+        };
+      };
+      t.oncomplete = () => resolve();
+      t.onerror = t.onabort = () => reject(t.error ?? new WalletError('Storage failed'));
+    });
+  })());
+}
+const load = async () => (await migrate(), kvGet<Stored>(WALLET));
 
 /** Public seeds of the recovery tree at this epoch and the next 32. */
 function setupSeeds(master: Uint8Array, epoch: number) {
   const seed = (e: number) => bytesToHex(publicSeed(master, keyId(e, RECOVERY_HEIGHT)));
   return { pkSeed: seed(epoch), next: Array.from({ length: 32 }, (_, i) => seed(epoch + 1 + i)) };
 }
-const save = (s: Stored) => kvSet('wallet', s);
+const save = (s: Stored) => kvSet(WALLET, s);
 
 export const hasWallet = async () => (await load()) !== undefined;
+/** This wallet's address on another chain this browser holds it on, if any: the same phrase gives the same address everywhere. */
+export async function walletElsewhere(): Promise<{ address: Address; chain: Net } | null> {
+  for (const c of CHAINS) {
+    if (c.id === NET.id) continue;
+    const w = await kvGet<Stored>(`wallet:${c.id}`);
+    if (w) return { address: w.address, chain: c };
+  }
+  return null;
+}
 
 /** Ask the browser not to evict our storage. Resolves to whether it is persistent. */
 export async function persistStorage() {
@@ -287,9 +372,12 @@ function update(session: Session, change: (s: Stored) => void) {
 
 // ---------- leaf counters ----------
 
-const floorKey = (address: Address, pkSeed: Hex) => `${address.toLowerCase()}:${pkSeed.toLowerCase()}`;
+// Per chain: the shared first recovery key has the same seed everywhere, and
+// each chain counts only its own share of it.
+const floorKey = (address: Address, pkSeed: Hex) => `${NET.id}:${address.toLowerCase()}:${pkSeed.toLowerCase()}`;
 
 async function getFloor(address: Address, pkSeed: Hex): Promise<number> {
+  await migrate();
   return ((await tx('floor', 'readonly', (s) => s.get(floorKey(address, pkSeed)))) as number | undefined) ?? 0;
 }
 
@@ -511,13 +599,16 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
 
   let rec = rec0;
   let recEpoch = 0;
-  let leaf = 0;
+  // Creating signs upward from the start of this chain's share.
+  let leaf = PART0;
   let chainNext = 0;
   if (restore) {
     let next = 0;
     const exists = await deployedAgreed(address);
     // A mistyped word can still pass the checksum and lead to a different,
     // empty account. Restoring one that was never activated needs a yes.
+    // The same address as this wallet on another chain proves the words are right.
+    if (!exists && !allowNew && same((await walletElsewhere())?.address ?? '0x', address)) allowNew = true;
     if (!exists && !allowNew) {
       throw Object.assign(
         new WalletError(`No activated account belongs to this phrase. It would restore ${address}. Check every word; if this is a wallet you created and never activated, confirm below.`),
@@ -540,11 +631,16 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     // A never activated account has no chain counter to start from, and a
     // device that created it signs from leaf 0 upward: take a window of the
     // tree that creating never reaches.
-    const lo = exists ? next + RESTORE_MARGIN : UNDEPLOYED_RESTORE_BASE;
+    // The shared first recovery key signs only inside this chain's share.
+    const base = recBase(recEpoch);
+    const top = recEpoch === 0 ? PART0 + RECOVERY_PART : 1 << RECOVERY_HEIGHT;
+    const scale = recEpoch === 0 ? RECOVERY_PART / (1 << RECOVERY_HEIGHT) : 1;
+    if (exists && recEpoch === 0 && next !== 0 && (next < base || next > top)) throw new WalletError('This account\'s recovery key was used outside this chain\'s share. Restore is not safe; contact support.');
+    const lo = exists ? Math.max(next, base) + RESTORE_MARGIN : base + UNDEPLOYED_RESTORE_BASE * scale;
     // The reserve keeps leaves for a restore that has removed every device; a
     // restore that starts with none left may use it.
     const noDevices = next > 0 && (await devicesAgreed(address)).length === 0;
-    const hi = Math.min(lo + RESTORE_WINDOW, (1 << RECOVERY_HEIGHT) - (noDevices ? 2 : RECOVERY_RESERVE));
+    const hi = Math.min(lo + RESTORE_WINDOW * scale, top - (noDevices ? 2 : RECOVERY_RESERVE * scale));
     if (hi - lo < 64) throw new WalletError('The recovery key is nearly used up. Restore is not safe; contact support.');
     leaf = lo + randomBelow(hi - lo);
   }
@@ -572,7 +668,7 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     await save(stored);
   });
   // Same account again: keep its records, which still guard against paying twice.
-  if (!before || !same(before, address)) await kvSet('activity', []);
+  if (!before || !same(before, address)) await kvSet(ACTIVITY, []);
   // Sealed and stored: the plain phrase and the recovery tree's secret go now.
   master.fill(0);
   rec.tree.skSeed.fill(0);
@@ -598,7 +694,7 @@ export async function requestLink(device: NewDevice) {
   const key = pub(device.tree);
   const secret = newSecret();
   const id = mailboxId(secret);
-  const mac = keyMac(secret, apeChain.id, key);
+  const mac = keyMac(secret, NET.id, key);
   const res = await fetch(`${API}/api/pair`, { method: 'POST', headers: json, body: JSON.stringify({ id, key, mac }) });
   const body = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
   if (res.status === 429 || res.status === 503) throw new WalletError('The link server is busy. Wait a few minutes and try again.');
@@ -624,7 +720,7 @@ export async function pollLink(id: string, device: NewDevice, secret: string): P
   if (!res.ok) return [];
   const body = (await res.json().catch(() => ({}))) as { key?: DeviceKey; mac?: Hex; offers?: unknown };
   const key = pub(device.tree);
-  if (!body.key || !same(body.key.root, key.root) || !same(body.key.pkSeed, key.pkSeed) || !body.mac || !same(body.mac, keyMac(secret, apeChain.id, key))) {
+  if (!body.key || !same(body.key.root, key.root) || !same(body.key.pkSeed, key.pkSeed) || !body.mac || !same(body.mac, keyMac(secret, NET.id, key))) {
     throw new WalletError('The link server no longer holds this device\'s key. Do not approve this code; if you already did, remove that device on your other device now.');
   }
   return Array.isArray(body.offers) ? (body.offers.slice(0, MAX_OFFERS) as LinkOffer[]) : [];
@@ -686,7 +782,7 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
   await replaceWallet(expected, gen, async () => {
     await save(stored);
   });
-  if (!before || !same(before, offer.address)) await kvSet('activity', []);
+  if (!before || !same(before, offer.address)) await kvSet(ACTIVITY, []);
   if (locks !== gen) throw (device.secret.fill(0), device.tree.skSeed.fill(0), savedButLocked());
   startHeartbeat();
   return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct };
@@ -710,7 +806,7 @@ export async function fetchLink(typedCode: string): Promise<PendingLink> {
   const body = (await res.json().catch(() => null)) as { key: DeviceKey; mac: Hex; offers?: unknown[] } | null;
   if (!body?.key) throw new WalletError('The link server returned an unexpected answer. Try again.');
   const { key, mac, offers } = body;
-  if (key.height !== HEIGHT || !same(keyMac(secret, apeChain.id, key), mac)) {
+  if (key.height !== HEIGHT || !same(keyMac(secret, NET.id, key), mac)) {
     throw new WalletError('Link server returned a key that does not match the code.');
   }
   // Someone else already answered this code: it leaked. Start over.
@@ -795,7 +891,7 @@ async function skipAfterCrash(address: Address, deviceSeed: Hex | null, others: 
     const keys = (await tx('kv', 'readonly', (st) => st.getAllKeys())) as string[];
     let crashed = false;
     const held = new Set(((await navigator.locks.query()).held ?? []).map((l) => l.name));
-    for (const k of keys.filter((k) => String(k).startsWith('tab:'))) {
+    for (const k of keys.filter((k) => String(k).startsWith(TAB_PREFIX))) {
       if (!held.has(`quanta-${k}`)) {
         crashed = true;
         await tx('kv', 'readwrite', (st) => st.delete(k));
@@ -812,7 +908,10 @@ async function skipAfterCrash(address: Address, deviceSeed: Hex | null, others: 
   });
 }
 
-const TAB = `tab:${crypto.randomUUID()}`;
+// Per chain: a crash on one chain must be noticed by that chain's next
+// unlock, not cleared by an unlock on another.
+const TAB_PREFIX = `tab:${NET.id}:`;
+const TAB = `${TAB_PREFIX}${crypto.randomUUID()}`;
 const HEARTBEAT_MS = 20_000;
 let beat: ReturnType<typeof setInterval> | undefined;
 /** Also called when a page comes back from the back/forward cache. */
@@ -992,7 +1091,7 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
   // Stay below a restore's margin too: someone can deploy the account around
   // our recovery key while refusing our activations, and a restore elsewhere
   // then starts at leaf 32.
-  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= CREATE_LIMIT) {
+  if (recovery && !session.setup!.restore && (await getFloor(session.address, seed)) >= recBase(session.setup!.epoch) + CREATE_LIMIT) {
     throw new WalletError('Too many activation attempts on this device. Restore with your recovery phrase instead.');
   }
 
@@ -1030,7 +1129,9 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
       return bytesToHex(encodeSignature({ leaf, ots: Array(LEN).fill(zero), path: Array(t.height).fill(zero) }, slot));
     },
     async signUserOperation(params) {
-      const { chainId = apeChain.id, ...op } = params;
+      const { chainId = NET.id, ...op } = params;
+      // A signature binds the chain id: never sign one for another chain.
+      if (chainId !== NET.id) throw new WalletError('Unexpected chain. Nothing was signed.');
       checkGas(op);
       if (op.nonce >> 64n !== BigInt(slot)) throw new WalletError('Unexpected nonce lane. Nothing was signed.');
       const hash = getUserOperationHash({
@@ -1078,8 +1179,13 @@ async function toQuantaAccount(session: Session, signer: Signer): Promise<SmartA
           throw new WalletError(signer === 'device' ? 'Only the keys reserved for rotation are left. Rotate your key first.' : 'Key tree exhausted');
         }
         // Checked again under the lock: two tabs or a crash bump can pass the early check.
-        if (signer === 'recovery' && !session.setup!.restore && n >= CREATE_LIMIT) {
+        if (signer === 'recovery' && !session.setup!.restore && n >= recBase(session.setup!.epoch) + CREATE_LIMIT) {
           throw new WalletError('Too many activation attempts on this device. Restore with your recovery phrase instead.');
+        }
+        // The shared first recovery key: never a leaf outside this chain's
+        // share, which another chain may sign with.
+        if (recovery && session.setup!.epoch === 0 && (n < PART0 || n >= PART0 + RECOVERY_PART)) {
+          throw new WalletError('The recovery key would sign outside this chain\'s share. Nothing was signed.');
         }
         await raiseFloor(session.address, seed, n + 1); // on disk before the signature exists
         // Wiped by lock while a flow was waiting: stop before spending a leaf.
@@ -1102,7 +1208,7 @@ const selfCall = (fn: KeyFn, args: readonly unknown[]): Call => ({
   data: encodeFunctionData({ abi: accountAbi, functionName: fn, args } as never),
 });
 
-export const activity = async (): Promise<Activity[]> => (await kvGet<Activity[]>('activity')) ?? [];
+export const activity = async (): Promise<Activity[]> => (await kvGet<Activity[]>(ACTIVITY)) ?? [];
 
 /** Address book. Not secret, so it stays readable while locked; it belongs to this browser only. */
 export type Contact = { name: string; address: Address };
@@ -1144,7 +1250,7 @@ function record(a: Activity) {
       if (cur.surprise && !a.shown) next = { ...next, surprise: true };
       list[i] = next;
     } else list.unshift(a);
-    await kvSet('activity', list.slice(0, 100));
+    await kvSet(ACTIVITY, list.slice(0, 100));
   });
 }
 
@@ -1154,7 +1260,7 @@ function friendly(e: unknown, paid = false): Error {
   // A paymaster paid reset never needs the account's APE: relayer text must
   // not push a restore toward funding an account a lost device can sweep.
   if (paid && text.includes('AA21')) return new WalletError('The free recovery reset was refused just now. Try again later.');
-  if (text.includes('AA21')) return new WalletError('Not enough APE to cover the network fee.');
+  if (text.includes('AA21')) return new WalletError(`Not enough ${NET.symbol} to cover the network fee.`);
   if (text.includes('AA22')) return new WalletError('This device is not active yet. Newly linked devices wait 24 hours before they can sign.');
   if (text.includes('AA25')) return new WalletError('Another transaction from this device is in flight. Try again shortly, from this device.');
   // Relayer text alone never moves a restore to the self paid reset.
@@ -1162,7 +1268,7 @@ function friendly(e: unknown, paid = false): Error {
   if (text.includes('already pending')) return new WalletError('Wait for your previous transaction to confirm, then try again from this device.');
   if (/rate limited/.test(text)) return new WalletError('Too many requests. Wait a minute and try again from this device: check Activity before sending it from another one.');
   // Temporary: never a reason to fund an account a thief may still sweep.
-  if (/used up for today/.test(text)) return new WalletError('The free recovery reset is busy today. Try again later; do not send APE to this account while a lost device is still on it.');
+  if (/used up for today/.test(text)) return new WalletError(`The free recovery reset is busy today. Try again later; do not send ${NET.symbol} to this account while a lost device is still on it.`);
   if (/recent recovery reset/.test(text)) return new WalletError('A recovery reset failed recently. Try again in an hour.');
   // Never show text from the relayer or an RPC: it could be crafted to mislead.
   return new WalletError('The network could not take this transaction. Try again in a few minutes, from this device: check Activity before sending it from another one.');
@@ -1327,8 +1433,8 @@ async function prepare(session: Session, calls: Call[], signer: Signer, callGas?
     if (balance < need) {
       throw new WalletError(
         signer === 'recovery'
-          ? `Not enough APE for this reset. Send ${formatEther(need - balance)} APE to the account, no more: a lost device still on the account can take anything extra. Then finish the restore at once.`
-          : 'Not enough APE to cover the amount and the network fee.',
+          ? `Not enough ${NET.symbol} for this reset. Send ${formatEther(need - balance)} ${NET.symbol} to the account, no more: a lost device still on the account can take anything extra. Then finish the restore at once.`
+          : `Not enough ${NET.symbol} to cover the amount and the network fee.`,
       );
     }
   }
@@ -1369,7 +1475,7 @@ function markTold(userOpHash: Hex) {
     // told it may not have gone through, so warn before the next signature.
     else if (x.status === 'success' && !x.shown) x.surprise = true;
     else return;
-    await kvSet('activity', list);
+    await kvSet(ACTIVITY, list);
   });
 }
 
@@ -1393,7 +1499,7 @@ async function refuseSurprise(nonce: bigint) {
   if (hit.length === 0) return;
   const seen = new Set(hit);
   await kvSet(
-    'activity',
+    ACTIVITY,
     list.map((a) => (seen.has(a) ? { ...a, status: a.status === 'refused' ? ('unknown' as const) : a.status, surprise: false, shown: true } : a)),
   );
   throw new WalletError('An earlier transaction may have gone through after all. Check Activity before sending again.');
@@ -1412,7 +1518,7 @@ const rejected = (e: unknown) => {
 
 async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 'to' | 'value'>, send?: Sender) {
   const userOpHash = getUserOperationHash({
-    chainId: apeChain.id,
+    chainId: NET.id,
     entryPointAddress: entryPoint07Address,
     entryPointVersion: '0.7',
     userOperation: op,
@@ -1447,10 +1553,10 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
       }
       if (!retry) throw new WalletError('This transaction was already submitted. Check Activity.');
       const others = list.filter((x) => x.userOpHash !== userOpHash);
-      await kvSet('activity', [a, ...others].slice(0, 100));
+      await kvSet(ACTIVITY, [a, ...others].slice(0, 100));
       return;
     }
-    await kvSet('activity', [a, ...list].slice(0, 100));
+    await kvSet(ACTIVITY, [a, ...list].slice(0, 100));
   });
   let signature: Hex;
   try {
@@ -1523,37 +1629,37 @@ async function submit({ account, op }: Prepared, entry: Pick<Activity, 'kind' | 
 async function rescueSender(eth: EIP1193Provider): Promise<Sender> {
   // Connect and switch to ApeChain before anything is signed, so turning the
   // wallet down here costs no recovery leaf.
-  const wc = createWalletClient({ chain: apeChain, transport: custom(eth) });
+  const wc = createWalletClient({ chain: NET.viem, transport: custom(eth) });
   let from: Address;
   let chain: number;
   try {
     [from] = await wc.requestAddresses();
-    if ((await wc.getChainId()) !== apeChain.id) await wc.switchChain({ id: apeChain.id }).catch(() => wc.addChain({ chain: apeChain }));
+    if ((await wc.getChainId()) !== NET.id) await wc.switchChain({ id: NET.id }).catch(() => wc.addChain({ chain: NET.viem }));
     chain = await wc.getChainId();
   } catch {
     // Never show the other wallet's own text: it is not ours to vouch for.
     throw new WalletError('Your other wallet did not connect. Nothing was signed.');
   }
-  if (!from || chain !== apeChain.id) throw new WalletError('Switch your other wallet to ApeChain, then try again. Nothing was signed.');
+  if (!from || chain !== NET.id) throw new WalletError(`Switch your other wallet to ${NET.name}, then try again. Nothing was signed.`);
   const requiredOf = (op: UserOperation<'0.7'>) => (op.verificationGasLimit + op.callGasLimit + op.preVerificationGas) * op.maxFeePerGas;
   const sender: Sender = async (op) => {
     const required = requiredOf(op);
     await wc.writeContract({
       account: from,
-      chain: apeChain,
+      chain: NET.viem,
       address: RESCUE,
       abi: rescueAbi,
       functionName: 'depositAndHandle',
       args: [op.sender, required, [toPackedUserOperation(op)], from],
       value: required,
     });
-    return getUserOperationHash({ chainId: apeChain.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
+    return getUserOperationHash({ chainId: NET.id, entryPointAddress: entryPoint07Address, entryPointVersion: '0.7', userOperation: op });
   };
   sender.funds = async (op) => {
     // The outer transaction burns about as much gas again as the operation.
     const need = requiredOf(op) * 2n;
     const have = await publicClient.getBalance({ address: from });
-    if (have < need) throw new WalletError(`Your other wallet needs ${formatEther(need - have)} more APE for this step. Nothing was signed.`);
+    if (have < need) throw new WalletError(`Your other wallet needs ${formatEther(need - have)} more ${NET.symbol} for this step. Nothing was signed.`);
   };
   return sender;
 }
@@ -1615,7 +1721,7 @@ async function finishSetupWith(session: Session, send?: Sender): Promise<Session
           try {
             await submit(await prepare(session, reset, 'recovery', RESET_CALL_GAS), { kind: 'setup' });
           } catch (e2) {
-            if (/Not enough APE/.test((e2 as Error).message)) throw e;
+            if (/Not enough /.test((e2 as Error).message)) throw e;
             throw e2;
           }
         } else throw e;

@@ -3,6 +3,7 @@
 // one Durable Object, so the per account lock, the submission queue and the
 // mailbox are consistent across the whole deployment, not per instance.
 import { DurableObject } from 'cloudflare:workers';
+import { CHAINS, netById } from '../src/chains.ts';
 import { createRelayer } from '../relayer/handler.ts';
 import { createPairing } from '../relayer/pairing.ts';
 
@@ -62,6 +63,7 @@ async function readCapped(req: Request) {
 export class Relay extends DurableObject<Env> {
   // Built on first use, so a missing relayer key never takes the mailbox down.
   #relay?: ReturnType<typeof createRelayer>;
+  #net?: number;
   async fetch(req: Request) {
     const url = new URL(req.url);
     let body: unknown = null;
@@ -74,12 +76,22 @@ export class Relay extends DurableObject<Env> {
         return reply(400, { error: 'bad json' });
       }
     }
-    if (url.pathname === '/api/relay' && req.method === 'POST') {
+    // /api/relay is ApeChain, kept for clients from before multi chain.
+    const m = /^\/api\/relay(?:\/(\d{1,10}))?$/.exec(url.pathname);
+    const net = m && netById(Number(m[1] ?? CHAINS[0].id));
+    if (net && req.method === 'POST') {
       if (!body || Array.isArray(body)) return reply(200, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
-      this.#relay ??= createRelayer(this.env, {
-        get: (k) => this.ctx.storage.get(k),
-        put: (k, v) => this.ctx.storage.put(k, v),
-      });
+      // One Durable Object per chain (named by the Worker), so this one only ever serves one chain.
+      if (this.#net && this.#net !== net.id) return reply(404, { error: 'not found' });
+      this.#net = net.id;
+      this.#relay ??= createRelayer(
+        this.env,
+        {
+          get: (k) => this.ctx.storage.get(k),
+          put: (k, v) => this.ctx.storage.put(k, v),
+        },
+        net,
+      );
       return reply(200, await this.#relay(body as never, req.headers.get('x-quanta-client') ?? 'unknown'));
     }
     return reply(404, { error: 'not found' });
@@ -161,6 +173,10 @@ export default {
     if (url.pathname === '/api/pair' || url.pathname.startsWith('/api/pair/')) {
       return env.MAILBOX.get(env.MAILBOX.idFromName('main')).fetch(forwarded);
     }
-    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(forwarded);
+    // ApeChain keeps its original object ('main') and with it its state; every other chain gets its own.
+    const route = /^\/api\/relay\/(\d{1,10})$/.exec(url.pathname);
+    const chain = route ? netById(Number(route[1])) : CHAINS[0];
+    if (!chain) return reply(404, { error: 'not found' });
+    return env.RELAY.get(env.RELAY.idFromName(chain.id === CHAINS[0].id ? 'main' : `chain:${chain.id}`)).fetch(forwarded);
   },
 };

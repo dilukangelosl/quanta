@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { formatEther, getAddress, isAddress, keccak256, parseEther, type Address, type Hex } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
+import { CHAINS } from './chains.ts';
 import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
 
 /** How long the new device keeps listening for an approval. */
@@ -18,7 +19,8 @@ async function afterLock(fn: () => Promise<W.Session>) {
 
 const message = (e: unknown) => (e instanceof W.WalletError ? e.message : 'The network did not answer as expected. Try again shortly.');
 
-const EXPLORER = 'https://apescan.io';
+const EXPLORER = W.NET.explorer;
+const SYM = W.NET.symbol;
 const IDLE_LOCK_MS = 15 * 60_000;
 
 type View = 'loading' | 'welcome' | 'create' | 'restore' | 'link' | 'unlock' | 'home';
@@ -29,6 +31,7 @@ export default function App() {
   const [status, setStatus] = useState<W.Status | null>(null);
   const [syncError, setSyncError] = useState('');
   const [persistent, setPersistent] = useState<boolean | null>(null);
+  const [picker, setPicker] = useState(false);
 
   useEffect(() => {
     W.hasWallet().then((has) => setView(has ? 'unlock' : 'welcome'));
@@ -100,11 +103,19 @@ export default function App() {
           <img src={logo} alt="" width={28} height={28} />
           <span>Quanta</span>
         </div>
-        {session && (
-          <button className="ghost" onClick={lock}>
-            Lock
-          </button>
-        )}
+        <div className="row-tight">
+          {!session && (
+            <button className="chain" onClick={() => setPicker(true)}>
+              {W.NET.name}
+            </button>
+          )}
+          {session && (
+            <button className="ghost" onClick={lock}>
+              Lock
+            </button>
+          )}
+        </div>
+        <ChainPicker open={picker} onClose={() => setPicker(false)} />
       </header>
       <main>
         {view === 'loading' && <p className="muted">Loading</p>}
@@ -140,7 +151,7 @@ export default function App() {
             your recovery phrase safe.
           </p>
         )}
-        Unaudited software on ApeChain mainnet. Keep only small amounts here.{' '}
+        Unaudited software on mainnet. Keep only small amounts here.{' '}
         <a href="https://github.com/dilukangelosl/quanta" target="_blank" rel="noreferrer">
           Source
         </a>
@@ -164,6 +175,34 @@ function Card({ title, children, aside }: { title?: string; children: ReactNode;
 }
 
 function Welcome({ go }: { go: (v: View) => void }) {
+  const [elsewhere, setElsewhere] = useState<Awaited<ReturnType<typeof W.walletElsewhere>>>(null);
+  useEffect(() => void W.walletElsewhere().then(setElsewhere), []);
+  if (elsewhere)
+    return (
+      <Card title={`Add your wallet on ${W.NET.name}`}>
+        <div className="who">
+          <Avatar address={elsewhere.address} size={48} />
+          <span>
+            <strong>Your wallet on {elsewhere.chain.name}</strong>
+            <code className="muted small">{elsewhere.address}</code>
+          </span>
+        </div>
+        <p className="muted">
+          It has the same address here, but each chain keeps its own list of devices, so {W.NET.name} needs its own
+          setup. Enter your recovery phrase once, or link this browser from a device already set up on {W.NET.name}.
+          Nothing changes on {elsewhere.chain.name}.
+        </p>
+        <div className="stack">
+          <button onClick={() => go('restore')}>Set up with recovery phrase</button>
+          <button className="secondary" onClick={() => go('link')}>
+            Link from another device
+          </button>
+          <button className="secondary" onClick={() => W.switchChain(elsewhere.chain.id)}>
+            Back to {elsewhere.chain.name}
+          </button>
+        </div>
+      </Card>
+    );
   return (
     <div className="hero">
       <img src={logo} alt="Quanta" width={96} height={96} />
@@ -589,7 +628,8 @@ function Unlock({ onDone, go }: { onDone: (s: W.Session) => void; go: (v: View) 
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const fmt = (wei: bigint) => {
   const [i, d = ''] = formatEther(wei).split('.');
-  const frac = d.slice(0, 4).replace(/0+$/, '');
+  // Small amounts (ETH fees, say) keep their first digits instead of rounding to 0.
+  const frac = d.slice(0, i === '0' ? Math.max(4, d.search(/[1-9]/) + 3) : 4).replace(/0+$/, '');
   return Number(i).toLocaleString() + (frac ? '.' + frac : '');
 };
 const LABEL: Record<W.Activity['kind'], string> = {
@@ -849,7 +889,7 @@ const STATUS: Record<W.Activity['status'], string> = {
   pending: 'Pending',
   success: 'Confirmed',
   failed: 'Replaced',
-  unknown: 'Unconfirmed, check Apescan',
+  unknown: `Unconfirmed, check ${W.NET.explorerName}`,
   refused: 'Not sent',
 };
 
@@ -874,6 +914,7 @@ function Home(props: {
   const [now, setNow] = useState(() => Date.now());
   const [sheet, setSheet] = useState<SheetName>(null);
   const [sendTo, setSendTo] = useState<W.Contact | null>(null);
+  const [picker, setPicker] = useState(false);
   const active = status === 'active' && !syncError;
 
   const [devUnverified, setDevUnverified] = useState(false);
@@ -979,10 +1020,12 @@ function Home(props: {
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
         <p className="balance">
-          {bal === null ? '…' : fmt(bal)} <span>APE</span>
+          {bal === null ? '…' : fmt(bal)} <span>{SYM}</span>
         </p>
-        {dep > 0n && <p className="muted small">and {fmt(dep)} APE set aside for network fees</p>}
-        <p className="chain">ApeChain</p>
+        {dep > 0n && <p className="muted small">and {fmt(dep)} {SYM} set aside for network fees</p>}
+        <button className="chain" onClick={() => setPicker(true)}>
+          {W.NET.name}
+        </button>
       </section>
 
       {status === 'setup' && session.setup && (
@@ -990,7 +1033,7 @@ function Home(props: {
           <p className="muted small">
             {session.setup.restore
               ? 'One transaction signed with your recovery phrase registers this device, replaces the recovery key and removes every other device.'
-              : 'Add APE to your address (tap Receive), then activate. One transaction deploys your account and registers this device. A new account costs roughly 0.2 APE in fees.'}{' '}
+              : `Add ${SYM} to your address (tap Receive), then activate. One transaction deploys your account and registers this device. A new account costs ${W.NET.activateHint} in fees.`}{' '}
             After that this app forgets your recovery phrase.
           </p>
           <label>
@@ -1068,7 +1111,7 @@ function Home(props: {
       <section className="feed">
         <h2>Activity</h2>
         {acts.length === 0 ? (
-          <p className="muted small">Nothing yet. Tap Receive to add APE, then send it to anyone.</p>
+          <p className="muted small">Nothing yet. Tap Receive to add {SYM}, then send it to anyone.</p>
         ) : (
           <ul>
             {acts.map((a) => (
@@ -1098,7 +1141,7 @@ function Home(props: {
         )}
       </section>
 
-      <Sheet open={sheet === 'send'} title="Send APE" busy={busy === 'send'} onClose={() => setSheet(null)}>
+      <Sheet open={sheet === 'send'} title={`Send ${SYM}`} busy={busy === 'send'} onClose={() => setSheet(null)}>
         <SendSheet
           session={session}
           balance={bal}
@@ -1110,6 +1153,7 @@ function Home(props: {
           onClose={() => setSheet(null)}
         />
       </Sheet>
+      <ChainPicker open={picker} onClose={() => setPicker(false)} />
       <Sheet open={sheet === 'receive'} title="Receive" onClose={() => setSheet(null)}>
         <ReceiveSheet address={session.address} />
       </Sheet>
@@ -1168,7 +1212,7 @@ function ReceiveSheet({ address }: { address: Address }) {
           </button>
         )}
       </div>
-      <p className="muted small">Send only APE and tokens on ApeChain to this address.</p>
+      <p className="muted small">Send only {SYM} and tokens on {W.NET.name} to this address. It is the same address on every chain Quanta supports, but each chain has to be set up separately.</p>
     </div>
   );
 }
@@ -1369,7 +1413,7 @@ function SendSheet(props: {
           {status.text}
           {' · '}
           <a href={`${EXPLORER}/tx/${status.tx}`} target="_blank" rel="noreferrer">
-            View on Apescan
+            View on {W.NET.explorerName}
           </a>
         </p>
         {who}
@@ -1468,7 +1512,7 @@ function SendSheet(props: {
             Amount
             <input inputMode="decimal" placeholder="0" autoFocus value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
           </label>
-          <p className="muted small">{props.balance === null ? '' : `${fmt(props.balance)} APE available`}</p>
+          <p className="muted small">{props.balance === null ? '' : `${fmt(props.balance)} ${SYM} available`}</p>
           {err && <p className="error">{err}</p>}
           <div className="row">
             <button type="button" className="secondary" onClick={() => (setPicked(false), setStatus(null))}>
@@ -1485,9 +1529,9 @@ function SendSheet(props: {
             <dt>To</dt>
             <dd>{contact?.name ?? short(to)}</dd>
             <dt>Amount</dt>
-            <dd>{amount} APE</dd>
+            <dd>{amount} {SYM}</dd>
             <dt>Network fee</dt>
-            <dd>Up to {fmt(review.maxFee)} APE, unused part is refunded</dd>
+            <dd>Up to {fmt(review.maxFee)} {SYM}, unused part is refunded</dd>
           </dl>
           <label>
             Your password
@@ -1505,5 +1549,26 @@ function SendSheet(props: {
       )}
       {status && <p className="error">{status.text}</p>}
     </div>
+  );
+}
+
+function ChainPicker({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <Sheet open={open} title="Network" onClose={onClose}>
+      <p className="muted small">Your address is the same on every network. Switching locks the wallet; unlock again on the other network.</p>
+      <ul className="people">
+        {CHAINS.map((c) => (
+          <li key={c.id}>
+            <button className="person" disabled={c.id === W.NET.id} onClick={() => W.switchChain(c.id)}>
+              <span className="glyph">{c.symbol}</span>
+              <span>
+                <strong>{c.name}</strong>
+                <span className="muted small">{c.id === W.NET.id ? 'Current network' : `Pay fees in ${c.symbol}`}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Sheet>
   );
 }

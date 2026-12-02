@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { formatEther, getAddress, isAddress, parseEther, type Address } from 'viem';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
+import { formatEther, getAddress, isAddress, keccak256, parseEther, type Address, type Hex } from 'viem';
 import logo from '../../assets/icon-256.png';
 import * as W from './wallet.ts';
 import { CODE_LIFETIME_MS, LINK_CHARS, formatCode } from './pairing.ts';
@@ -600,259 +600,6 @@ const LABEL: Record<W.Activity['kind'], string> = {
   remove: 'Removed a device',
 };
 
-function Home(props: {
-  session: W.Session;
-  status: W.Status | null;
-  syncError: string;
-  setSession: (s: W.Session) => void;
-  onResync: () => void;
-}) {
-  const { session, status, syncError } = props;
-  const [bal, setBal] = useState<bigint | null>(null);
-  const [dep, setDep] = useState(0n);
-  const [acts, setActs] = useState<W.Activity[]>([]);
-  const [devs, setDevs] = useState<W.Device[]>([]);
-  const [copied, setCopied] = useState(false);
-  const [busy, setBusy] = useState('');
-  const [left, setLeft] = useState<number | null>(null);
-  const [now, setNow] = useState(() => Date.now());
-  const active = status === 'active' && !syncError;
-
-  const [devUnverified, setDevUnverified] = useState(false);
-  const [setupPw, setSetupPw] = useState('');
-  const refresh = useCallback(async () => {
-    const [b, d] = await Promise.all([
-      W.balance(session.address).catch(() => null),
-      W.devices(session.address).catch(() => null),
-    ]);
-    if (b !== null) (setBal(b.native), setDep(b.deposit));
-    if (d !== null) setDevs(d);
-    setDevUnverified(d === null);
-    await W.reconcile(session).catch(() => {});
-    setActs(await W.activity());
-    setLeft(await W.remaining(session));
-    setNow(Date.now());
-  }, [session]);
-
-  useEffect(() => {
-    void refresh(); // first poll now, then every 8 seconds
-    const t = setInterval(refresh, 8000);
-    return () => clearInterval(t);
-  }, [refresh]);
-
-  async function run(label: string, fn: () => Promise<void>) {
-    setBusy(label);
-    try {
-      await fn();
-    } catch (e) {
-      alert(message(e));
-    } finally {
-      setBusy('');
-      refresh();
-    }
-  }
-
-  async function copy() {
-    await navigator.clipboard.writeText(session.address);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  }
-
-  return (
-    <div className="home">
-      {syncError && (
-        <div className="note">
-          <strong>Could not verify your account.</strong> {syncError} Sending is paused until this clears.{' '}
-          <button className="link" onClick={props.onResync}>
-            Try again
-          </button>
-        </div>
-      )}
-      {status === 'pending' && !syncError && (
-        <div className="note">
-          <strong>This device is linked and waiting.</strong> New devices can sign 24 hours after they were approved,
-          so a device approved by mistake can be removed first. Until then, use your other device.
-        </div>
-      )}
-      {devUnverified && (
-        <div className="note">
-          <strong>Could not verify this account's devices.</strong> One of the two network providers did not answer, so a
-          newly added device might not be shown. Check again before trusting the device list.
-        </div>
-      )}
-      {devs.some((d) => d.activeAfter * 1000 > now && d.slot !== session.slot) && (
-        <div className="note">
-          <strong>A new device was added to this account.</strong> It can sign from{' '}
-          {new Date(Math.max(...devs.map((d) => d.activeAfter)) * 1000).toLocaleString()}. Keep it only if it is a device
-          you are holding and set up yourself. If a website, message or person gave you the code you approved, it is an
-          attack: remove it under Devices now.
-        </div>
-      )}
-      {status === 'superseded' && !syncError && (
-        <div className="note">
-          <strong>Another restore of this wallet finished first.</strong> This device was not registered. Restore again
-          here with your recovery phrase, or link this device from the one that finished.
-        </div>
-      )}
-      {status === 'removed' && !syncError && (
-        <div className="note">
-          <strong>This device is no longer on the account.</strong> It was removed, or setup never finished. Link it again
-          from another device, or restore with your recovery phrase.
-        </div>
-      )}
-
-      <Card>
-        <p className="muted small">Balance</p>
-        <p className="balance">
-          {bal === null ? '…' : fmt(bal)} <span>APE</span>
-        </p>
-        {dep > 0n && <p className="muted small">Plus {fmt(dep)} APE held for network fees</p>}
-        <button className="address" onClick={copy} title="Copy address">
-          <code>{session.address}</code>
-          <span>{copied ? 'Copied' : 'Copy'}</span>
-        </button>
-      </Card>
-
-      {status === 'setup' && session.setup && (
-        <Card title={session.setup.restore ? 'Finish restoring' : 'Activate this device'}>
-          <p className="muted small">
-            {session.setup.restore
-              ? `One transaction signed with your recovery phrase registers this device, replaces the recovery key${
-                  ' and removes every other device'
-                }.`
-              : 'Send APE to the address above, then activate. One transaction deploys your account and registers this device. A new account costs roughly 0.2 APE in fees.'}{' '}
-            After that this app forgets your recovery phrase.
-          </p>
-          <label>
-            Password
-            <input type="password" autoComplete="current-password" value={setupPw} onChange={(e) => setSetupPw(e.target.value)} />
-          </label>
-          <button
-            disabled={!!busy || !setupPw || (!bal && !session.setup.restore)}
-            onClick={() =>
-              run('setup', async () => {
-                // The phrase is decrypted only now, for these signatures.
-                const pw = setupPw;
-                setSetupPw('');
-                props.setSession(await W.finishSetup(session, pw));
-                props.onResync();
-              })
-            }
-          >
-            {busy === 'setup' ? 'Activating' : session.setup.restore ? 'Finish restore' : 'Activate'}
-          </button>
-          {(window as { ethereum?: unknown }).ethereum !== undefined && (
-            <>
-              <p className="muted small">
-                Or pay the fees from another wallet in this browser (MetaMask or similar). It funds and runs each step in
-                one transaction, so nothing sits in this account for a lost device to take, and it does not depend on the
-                free reset.
-              </p>
-              <button
-                className="secondary"
-                disabled={!!busy || !setupPw}
-                onClick={() =>
-                  run('setup', async () => {
-                    const pw = setupPw;
-                    setSetupPw('');
-                    const eth = (window as unknown as { ethereum: import('viem').EIP1193Provider }).ethereum;
-                    props.setSession(await W.finishSetup(session, pw, eth));
-                    props.onResync();
-                  })
-                }
-              >
-                Pay from another wallet
-              </button>
-            </>
-          )}
-        </Card>
-      )}
-
-      {active && (
-        <SendCard
-          session={session}
-          balance={bal}
-          disabled={!!busy || left === null || left <= W.RESERVE}
-          onBusy={(b) => setBusy(b ? 'send' : '')}
-          onDone={refresh}
-        />
-      )}
-
-      {active && (
-        <DevicesCard
-          session={session}
-          devices={devs}
-          now={now}
-          busy={busy}
-          onBusy={(b) => setBusy(b ? 'link' : '')}
-          onDone={refresh}
-        />
-      )}
-
-      {active && (
-        <Card
-          title="Key health"
-          aside={left !== null && <span className={`pill ${left < W.ROTATE_BELOW ? 'bad' : 'ok'}`}>{left} left</span>}
-        >
-          <div className="meter">
-            <div style={{ width: `${((left ?? 0) / (1 << W.HEIGHT)) * 100}%` }} />
-          </div>
-          <p className="muted small">
-            Each transaction uses one single use key. This device's key set #{session.epoch + 1} has {left ?? '…'} of{' '}
-            {1 << W.HEIGHT} remaining. The last {W.RESERVE} are kept for rotation.
-            {left !== null && left < W.ROTATE_BELOW ? ' Rotate now, before it runs out.' : ''}
-          </p>
-          <button
-            className="secondary"
-            disabled={!!busy || !left}
-            onClick={() =>
-              confirm('Generate a fresh key set for this device? This costs a small network fee.') &&
-              run('rotate', async () => props.setSession(await W.rotate(session)))
-            }
-          >
-            {busy === 'rotate' ? 'Rotating' : 'Rotate key'}
-          </button>
-        </Card>
-      )}
-
-      <Card title="Activity">
-        {acts.length === 0 ? (
-          <p className="muted small">No transactions yet.</p>
-        ) : (
-          <ul className="acts">
-            {acts.map((a) => (
-              <li key={a.userOpHash}>
-                <div>
-                  <strong>{a.kind === 'send' ? `Sent ${fmt(BigInt(a.value ?? 0))} APE` : LABEL[a.kind]}</strong>
-                  <span className="muted small">
-                    {a.to ? `to ${short(a.to)} · ` : ''}
-                    {new Date(a.time).toLocaleString()}
-                  </span>
-                </div>
-                {a.txHash ? (
-                  <a className={`pill ${a.status === 'success' ? 'ok' : 'bad'}`} href={`${EXPLORER}/tx/${a.txHash}`} target="_blank" rel="noreferrer">
-                    {a.status === 'success' ? 'Confirmed' : 'Failed'}
-                  </a>
-                ) : (
-                  <span className={`pill ${a.status === 'failed' ? 'bad' : ''}`}>
-                    {a.status === 'failed'
-                      ? 'Replaced'
-                      : a.status === 'unknown'
-                        ? 'Unconfirmed, check Apescan'
-                        : a.status === 'refused'
-                          ? 'Not sent'
-                          : 'Pending'}
-                  </span>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-    </div>
-  );
-}
-
 function DevicesCard(props: {
   session: W.Session;
   devices: W.Device[];
@@ -1021,20 +768,522 @@ function DevicesCard(props: {
   );
 }
 
-function SendCard(props: {
+/** Every address gets its own colours and emoji, worked out from its hash: a
+ *  look-alike address an attacker planted shows a different face. */
+const FACES = ['🦊', '🐙', '🦉', '🐳', '🦄', '🐝', '🦋', '🐢', '🦁', '🐧', '🐸', '🦜', '🐼', '🦩', '🐯', '🐬', '🌵', '🍄', '🌻', '🪐', '⚡', '🔮', '🍉', '🧊'];
+function face(address: string) {
+  const h = keccak256(address.toLowerCase() as Hex);
+  const hue = parseInt(h.slice(2, 6), 16) % 360;
+  const hue2 = (hue + 30 + (parseInt(h.slice(6, 8), 16) % 90)) % 360;
+  return { hue, hue2, emoji: FACES[parseInt(h.slice(8, 10), 16) % FACES.length] };
+}
+
+function Avatar({ address, size = 40 }: { address: string; size?: number }) {
+  const f = useMemo(() => face(address), [address]);
+  return (
+    <span
+      className="avatar"
+      aria-hidden
+      style={{
+        width: size,
+        height: size,
+        fontSize: size * 0.5,
+        background: `linear-gradient(140deg, hsl(${f.hue} 80% 64%), hsl(${f.hue2} 72% 48%))`,
+      }}
+    >
+      {f.emoji}
+    </span>
+  );
+}
+
+const ICONS = {
+  send: 'M12 19V5m0 0-6 6m6-6 6 6',
+  receive: 'M12 5v14m0 0-6-6m6 6 6-6',
+  contacts: 'M16 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-5A3.5 3.5 0 0 0 4 17.5V19M10 10.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6M20 19v-1.5a3.5 3.5 0 0 0-2.5-3.35M15.5 4.6a3 3 0 0 1 0 5.8',
+  settings: 'M4 7h10m4 0h2M4 17h4m4 0h8M16 5v4M10 15v4',
+  key: 'M15 7a4 4 0 1 1-3.9 4.9L4 19v-3h3v-3h3l1.1-1.1A4 4 0 0 1 15 7',
+  device: 'M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1m3 15h2',
+  close: 'M6 6l12 12M18 6 6 18',
+};
+function Icon({ name }: { name: keyof typeof ICONS }) {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d={ICONS[name]} />
+    </svg>
+  );
+}
+
+/** A bottom sheet on the native dialog element: focus trap, Escape and backdrop for free. */
+function Sheet(props: { open: boolean; title: string; onClose: () => void; busy?: boolean; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const { open, busy, onClose } = props;
+  useEffect(() => {
+    const d = ref.current!;
+    if (open && !d.open) d.showModal();
+    if (!open && d.open) d.close();
+  }, [open]);
+  const close = () => !busy && onClose();
+  return (
+    <dialog
+      ref={ref}
+      className="sheet"
+      aria-label={props.title}
+      // A send in flight never loses its screen.
+      onCancel={(e) => (e.preventDefault(), close())}
+      onClick={(e) => e.target === ref.current && close()}
+    >
+      <div className="sheet-body">
+        <div className="sheet-head">
+          <h2>{props.title}</h2>
+          <button className="ghost round" aria-label="Close" disabled={busy} onClick={close}>
+            <Icon name="close" />
+          </button>
+        </div>
+        {open && props.children}
+      </div>
+    </dialog>
+  );
+}
+
+const STATUS: Record<W.Activity['status'], string> = {
+  pending: 'Pending',
+  success: 'Confirmed',
+  failed: 'Replaced',
+  unknown: 'Unconfirmed, check Apescan',
+  refused: 'Not sent',
+};
+
+type SheetName = 'send' | 'receive' | 'contacts' | 'settings' | null;
+
+function Home(props: {
+  session: W.Session;
+  status: W.Status | null;
+  syncError: string;
+  setSession: (s: W.Session) => void;
+  onResync: () => void;
+}) {
+  const { session, status, syncError } = props;
+  const [bal, setBal] = useState<bigint | null>(null);
+  const [dep, setDep] = useState(0n);
+  const [acts, setActs] = useState<W.Activity[]>([]);
+  const [devs, setDevs] = useState<W.Device[]>([]);
+  const [book, setBook] = useState<W.Contact[]>([]);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [left, setLeft] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [sheet, setSheet] = useState<SheetName>(null);
+  const [sendTo, setSendTo] = useState<W.Contact | null>(null);
+  const active = status === 'active' && !syncError;
+
+  const [devUnverified, setDevUnverified] = useState(false);
+  const [setupPw, setSetupPw] = useState('');
+  const refresh = useCallback(async () => {
+    const [b, d] = await Promise.all([
+      W.balance(session.address).catch(() => null),
+      W.devices(session.address).catch(() => null),
+    ]);
+    if (b !== null) (setBal(b.native), setDep(b.deposit));
+    if (d !== null) setDevs(d);
+    setDevUnverified(d === null);
+    await W.reconcile(session).catch(() => {});
+    setActs(await W.activity());
+    setBook(await W.contacts());
+    setLeft(await W.remaining(session));
+    setNow(Date.now());
+  }, [session]);
+
+  useEffect(() => {
+    void refresh(); // first poll now, then every 8 seconds
+    const t = setInterval(refresh, 8000);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  async function run(label: string, fn: () => Promise<void>) {
+    setBusy(label);
+    try {
+      await fn();
+    } catch (e) {
+      alert(message(e));
+    } finally {
+      setBusy('');
+      refresh();
+    }
+  }
+
+  async function copy() {
+    await navigator.clipboard.writeText(session.address);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+
+  const nameOf = (a?: string) => (a && book.find((c) => c.address.toLowerCase() === a.toLowerCase())?.name) || (a ? short(a) : '');
+  const open = (s: SheetName, to: W.Contact | null = null) => (setSendTo(to), setSheet(s));
+  const lowKeys = left !== null && left < W.ROTATE_BELOW;
+
+  return (
+    <div className="home">
+      {syncError && (
+        <div className="note">
+          <strong>Could not verify your account.</strong> {syncError} Sending is paused until this clears.{' '}
+          <button className="link" onClick={props.onResync}>
+            Try again
+          </button>
+        </div>
+      )}
+      {status === 'pending' && !syncError && (
+        <div className="note">
+          <strong>This device is linked and waiting.</strong> New devices can sign 24 hours after they were approved,
+          so a device approved by mistake can be removed first. Until then, use your other device.
+        </div>
+      )}
+      {devUnverified && (
+        <div className="note">
+          <strong>Could not verify this account's devices.</strong> One of the two network providers did not answer, so a
+          newly added device might not be shown. Check again before trusting the device list.
+        </div>
+      )}
+      {devs.some((d) => d.activeAfter * 1000 > now && d.slot !== session.slot) && (
+        <div className="note">
+          <strong>A new device was added to this account.</strong> It can sign from{' '}
+          {new Date(Math.max(...devs.map((d) => d.activeAfter)) * 1000).toLocaleString()}. Keep it only if it is a device
+          you are holding and set up yourself. If a website, message or person gave you the code you approved, it is an
+          attack: remove it in Settings now.
+        </div>
+      )}
+      {status === 'superseded' && !syncError && (
+        <div className="note">
+          <strong>Another restore of this wallet finished first.</strong> This device was not registered. Restore again
+          here with your recovery phrase, or link this device from the one that finished.
+        </div>
+      )}
+      {status === 'removed' && !syncError && (
+        <div className="note">
+          <strong>This device is no longer on the account.</strong> It was removed, or setup never finished. Link it again
+          from another device, or restore with your recovery phrase.
+        </div>
+      )}
+      {active && lowKeys && (
+        <div className="note">
+          <strong>This device is running low on signatures.</strong> {left} left.{' '}
+          <button className="link" onClick={() => open('settings')}>
+            Rotate its key
+          </button>
+        </div>
+      )}
+
+      <section className="hero-card" style={{ '--hue': face(session.address).hue, '--hue2': face(session.address).hue2 } as CSSProperties}>
+        <Avatar address={session.address} size={76} />
+        <button className="address" onClick={copy} title={session.address}>
+          <code>{short(session.address)}</code>
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+        <p className="balance">
+          {bal === null ? '…' : fmt(bal)} <span>APE</span>
+        </p>
+        {dep > 0n && <p className="muted small">and {fmt(dep)} APE set aside for network fees</p>}
+        <p className="chain">ApeChain</p>
+      </section>
+
+      {status === 'setup' && session.setup && (
+        <Card title={session.setup.restore ? 'Finish restoring' : 'Activate this device'}>
+          <p className="muted small">
+            {session.setup.restore
+              ? 'One transaction signed with your recovery phrase registers this device, replaces the recovery key and removes every other device.'
+              : 'Add APE to your address (tap Receive), then activate. One transaction deploys your account and registers this device. A new account costs roughly 0.2 APE in fees.'}{' '}
+            After that this app forgets your recovery phrase.
+          </p>
+          <label>
+            Password
+            <input type="password" autoComplete="current-password" value={setupPw} onChange={(e) => setSetupPw(e.target.value)} />
+          </label>
+          <button
+            disabled={!!busy || !setupPw || (!bal && !session.setup.restore)}
+            onClick={() =>
+              run('setup', async () => {
+                // The phrase is decrypted only now, for these signatures.
+                const pw = setupPw;
+                setSetupPw('');
+                props.setSession(await W.finishSetup(session, pw));
+                props.onResync();
+              })
+            }
+          >
+            {busy === 'setup' ? 'Activating' : session.setup.restore ? 'Finish restore' : 'Activate'}
+          </button>
+          {(window as { ethereum?: unknown }).ethereum !== undefined && (
+            <>
+              <p className="muted small">
+                Or pay the fees from another wallet in this browser (MetaMask or similar). It funds and runs each step in
+                one transaction, so nothing sits in this account for a lost device to take, and it does not depend on the
+                free reset.
+              </p>
+              <button
+                className="secondary"
+                disabled={!!busy || !setupPw}
+                onClick={() =>
+                  run('setup', async () => {
+                    const pw = setupPw;
+                    setSetupPw('');
+                    const eth = (window as unknown as { ethereum: import('viem').EIP1193Provider }).ethereum;
+                    props.setSession(await W.finishSetup(session, pw, eth));
+                    props.onResync();
+                  })
+                }
+              >
+                Pay from another wallet
+              </button>
+            </>
+          )}
+        </Card>
+      )}
+
+      <nav className="actions" aria-label="Wallet actions">
+        <button className="action" disabled={!active || !!busy || left === null || left <= W.RESERVE} onClick={() => open('send')}>
+          <span>
+            <Icon name="send" />
+          </span>
+          Send
+        </button>
+        <button className="action" onClick={() => open('receive')}>
+          <span>
+            <Icon name="receive" />
+          </span>
+          Receive
+        </button>
+        <button className="action" onClick={() => open('contacts')}>
+          <span>
+            <Icon name="contacts" />
+          </span>
+          Contacts
+        </button>
+        <button className="action" disabled={!active} onClick={() => open('settings')}>
+          <span>
+            <Icon name="settings" />
+          </span>
+          Settings
+        </button>
+      </nav>
+
+      <section className="feed">
+        <h2>Activity</h2>
+        {acts.length === 0 ? (
+          <p className="muted small">Nothing yet. Tap Receive to add APE, then send it to anyone.</p>
+        ) : (
+          <ul>
+            {acts.map((a) => (
+              <li key={a.userOpHash}>
+                {a.kind === 'send' && a.to ? <Avatar address={a.to} size={40} /> : (
+                  <span className="glyph">
+                    <Icon name={a.kind === 'link' || a.kind === 'remove' ? 'device' : 'key'} />
+                  </span>
+                )}
+                <div className="what">
+                  <strong>{a.kind === 'send' ? `To ${nameOf(a.to)}` : LABEL[a.kind]}</strong>
+                  <span className={`muted small ${a.status === 'failed' || a.status === 'refused' || a.status === 'unknown' ? 'flag' : ''}`}>
+                    {a.txHash ? (
+                      <a href={`${EXPLORER}/tx/${a.txHash}`} target="_blank" rel="noreferrer">
+                        {STATUS[a.status]}
+                      </a>
+                    ) : (
+                      STATUS[a.status]
+                    )}{' '}
+                    · {new Date(a.time).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                  </span>
+                </div>
+                {a.kind === 'send' && <span className="amt">−{fmt(BigInt(a.value ?? 0))}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <Sheet open={sheet === 'send'} title="Send APE" busy={busy === 'send'} onClose={() => setSheet(null)}>
+        <SendSheet
+          session={session}
+          balance={bal}
+          contacts={book}
+          recent={[...new Set(acts.filter((a) => a.kind === 'send' && a.to).map((a) => getAddress(a.to!)))]}
+          preset={sendTo}
+          onBusy={(b) => setBusy(b ? 'send' : '')}
+          onDone={refresh}
+          onClose={() => setSheet(null)}
+        />
+      </Sheet>
+      <Sheet open={sheet === 'receive'} title="Receive" onClose={() => setSheet(null)}>
+        <ReceiveSheet address={session.address} />
+      </Sheet>
+      <Sheet open={sheet === 'contacts'} title="Contacts" onClose={() => setSheet(null)}>
+        <ContactsSheet contacts={book} canSend={active} onChange={refresh} onSend={(c) => open('send', c)} />
+      </Sheet>
+      <Sheet open={sheet === 'settings'} title="Settings" busy={busy === 'link' || busy === 'rotate'} onClose={() => setSheet(null)}>
+        <DevicesCard session={session} devices={devs} now={now} busy={busy} onBusy={(b) => setBusy(b ? 'link' : '')} onDone={refresh} />
+        <Card title="Signatures" aside={left !== null && <span className={`pill ${lowKeys ? 'bad' : 'ok'}`}>{left} left</span>}>
+          <div className="meter">
+            <div style={{ width: `${((left ?? 0) / (1 << W.HEIGHT)) * 100}%` }} />
+          </div>
+          <p className="muted small">
+            Every transaction uses up one single use key, the price of being safe against quantum computers. This
+            device's key set #{session.epoch + 1} has {left ?? '…'} of {1 << W.HEIGHT} left; the last {W.RESERVE} are kept
+            for rotating to a fresh set.
+            {lowKeys ? ' Rotate now, before it runs out.' : ''}
+          </p>
+          <button
+            className="secondary"
+            disabled={!!busy || !left}
+            onClick={() =>
+              confirm('Generate a fresh key set for this device? This costs a small network fee.') &&
+              run('rotate', async () => props.setSession(await W.rotate(session)))
+            }
+          >
+            {busy === 'rotate' ? 'Rotating' : 'Rotate key'}
+          </button>
+        </Card>
+      </Sheet>
+    </div>
+  );
+}
+
+function ReceiveSheet({ address }: { address: Address }) {
+  const [copied, setCopied] = useState(false);
+  const share = typeof navigator.share === 'function';
+  return (
+    <div className="receive">
+      <Avatar address={address} size={64} />
+      {/* Grouped in fours so it can be read out and checked against the sender's screen. */}
+      <p className="addr-big">{address.slice(2).match(/.{1,4}/g)!.map((g, i) => <span key={i}>{i === 0 ? '0x' + g : g}</span>)}</p>
+      <div className="row">
+        <button
+          onClick={async () => {
+            await navigator.clipboard.writeText(address);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+        >
+          {copied ? 'Copied' : 'Copy address'}
+        </button>
+        {share && (
+          <button className="secondary" onClick={() => navigator.share({ text: address }).catch(() => {})}>
+            Share
+          </button>
+        )}
+      </div>
+      <p className="muted small">Send only APE and tokens on ApeChain to this address.</p>
+    </div>
+  );
+}
+
+function ContactsSheet(props: { contacts: W.Contact[]; canSend: boolean; onChange: () => void; onSend: (c: W.Contact) => void }) {
+  const [editing, setEditing] = useState<W.Contact | 'new' | null>(null);
+  const [name, setName] = useState('');
+  const [addr, setAddr] = useState('');
+  const [error, setError] = useState('');
+
+  const edit = (c: W.Contact | 'new') => {
+    setEditing(c);
+    setName(c === 'new' ? '' : c.name);
+    setAddr(c === 'new' ? '' : c.address);
+    setError('');
+  };
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    try {
+      await W.saveContact({ name, address: addr as Address }, editing === 'new' ? undefined : editing!.address);
+      setEditing(null);
+      props.onChange();
+    } catch (err) {
+      setError(message(err));
+    }
+  }
+
+  if (editing)
+    return (
+      <form onSubmit={save}>
+        {isAddress(addr) && <Avatar address={addr} size={56} />}
+        <label>
+          Name
+          <input value={name} maxLength={40} autoFocus onChange={(e) => setName(e.target.value)} />
+        </label>
+        <label>
+          Address
+          <input placeholder="0x…" spellCheck={false} autoComplete="off" value={addr} onChange={(e) => setAddr(e.target.value.trim())} />
+        </label>
+        {error && <p className="error">{error}</p>}
+        <div className="row">
+          {editing !== 'new' ? (
+            <button
+              type="button"
+              className="secondary danger"
+              onClick={async () => {
+                if (!confirm(`Delete ${editing.name}?`)) return;
+                await W.deleteContact(editing.address);
+                setEditing(null);
+                props.onChange();
+              }}
+            >
+              Delete
+            </button>
+          ) : (
+            <button type="button" className="secondary" onClick={() => setEditing(null)}>
+              Cancel
+            </button>
+          )}
+          <button type="submit" disabled={!name.trim() || !isAddress(addr)}>
+            Save
+          </button>
+        </div>
+      </form>
+    );
+
+  return (
+    <div>
+      {props.contacts.length === 0 ? (
+        <p className="muted small">Save the people you pay, so you pick a name instead of pasting an address.</p>
+      ) : (
+        <ul className="people">
+          {props.contacts.map((c) => (
+            <li key={c.address}>
+              <button className="person" onClick={() => edit(c)}>
+                <Avatar address={c.address} />
+                <span>
+                  <strong>{c.name}</strong>
+                  <span className="muted small">{short(c.address)}</span>
+                </span>
+              </button>
+              {props.canSend && (
+                <button className="secondary small-btn" onClick={() => props.onSend(c)}>
+                  Send
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <button onClick={() => edit('new')}>Add contact</button>
+    </div>
+  );
+}
+
+function SendSheet(props: {
   session: W.Session;
   balance: bigint | null;
-  disabled: boolean;
+  contacts: W.Contact[];
+  recent: Address[];
+  preset: W.Contact | null;
   onBusy: (b: boolean) => void;
   onDone: () => void;
+  onClose: () => void;
 }) {
-  const [to, setTo] = useState('');
+  const [to, setTo] = useState<string>(props.preset?.address ?? '');
+  const [picked, setPicked] = useState(!!props.preset);
   const [amount, setAmount] = useState('');
   const [review, setReview] = useState<W.Prepared | null>(null);
   const [quoting, setQuoting] = useState(false);
   const [password, setPassword] = useState('');
   const [status, setStatus] = useState<{ kind: 'error' | 'ok'; text: string; tx?: string } | null>(null);
   const [sending, setSending] = useState(false);
+  const [saveName, setSaveName] = useState('');
+  const [saved, setSaved] = useState(false);
 
   let value: bigint | null = null;
   try {
@@ -1042,10 +1291,20 @@ function SendCard(props: {
   } catch {
     value = null;
   }
+  const valid = isAddress(to);
+  const contact = valid ? props.contacts.find((c) => c.address.toLowerCase() === to.toLowerCase()) : undefined;
   const self = to.toLowerCase() === props.session.address.toLowerCase();
+  // Address poisoning: same start and end as someone saved, different middle.
+  const lookalike =
+    valid && !contact
+      ? props.contacts.find((c) => {
+          const [x, y] = [c.address.toLowerCase(), to.toLowerCase()];
+          return x !== y && x.slice(0, 6) === y.slice(0, 6) && x.slice(-4) === y.slice(-4);
+        })
+      : undefined;
   const err = !to
     ? ''
-    : !isAddress(to)
+    : !valid
       ? 'Not a valid address'
       : self
         ? 'That is your own address'
@@ -1054,7 +1313,10 @@ function SendCard(props: {
           : value !== null && props.balance !== null && value > props.balance
             ? 'More than your balance'
             : '';
-  const ready = !err && isAddress(to) && value !== null && value > 0n;
+  const ready = !err && valid && value !== null && value > 0n;
+  const q = to.toLowerCase();
+  const matches = props.contacts.filter((c) => !q || c.name.toLowerCase().includes(q) || c.address.toLowerCase().includes(q));
+  const recent = props.recent.filter((a) => !props.contacts.some((c) => c.address.toLowerCase() === a.toLowerCase())).slice(0, 5);
 
   // Build the exact operation up front so the review shows its real fee ceiling
   // and confirming signs precisely what was reviewed.
@@ -1062,7 +1324,7 @@ function SendCard(props: {
     setQuoting(true);
     setStatus(null);
     try {
-      setReview(await W.prepareSend(props.session, to as Address, value!));
+      setReview(await W.prepareSend(props.session, getAddress(to), value!));
     } catch (e) {
       setStatus({ kind: 'error', text: message(e).slice(0, 240) });
     } finally {
@@ -1076,12 +1338,9 @@ function SendCard(props: {
     setStatus(null);
     try {
       await W.verifyPassword(props.session, password);
-      const tx = await W.send(review!, to as Address, value!);
+      const tx = await W.send(review!, getAddress(to), value!);
       setStatus({ kind: 'ok', text: 'Sent', tx });
-      setTo('');
-      setAmount('');
       setPassword('');
-      setReview(null);
     } catch (e) {
       setStatus({ kind: 'error', text: message(e).slice(0, 240) });
       // Never offer to resubmit the same operation; review again from scratch.
@@ -1093,30 +1352,138 @@ function SendCard(props: {
     }
   }
 
+  const who = valid && (
+    <div className="who">
+      <Avatar address={to} size={48} />
+      <span>
+        <strong>{contact?.name ?? short(to)}</strong>
+        <code className="muted small">{getAddress(to)}</code>
+      </span>
+    </div>
+  );
+
+  if (status?.kind === 'ok')
+    return (
+      <div className="done">
+        <p className="success">
+          {status.text}
+          {' · '}
+          <a href={`${EXPLORER}/tx/${status.tx}`} target="_blank" rel="noreferrer">
+            View on Apescan
+          </a>
+        </p>
+        {who}
+        {!contact && !saved && (
+          <form
+            className="row"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await W.saveContact({ name: saveName, address: getAddress(to) }).then(() => (setSaved(true), props.onDone()), () => {});
+            }}
+          >
+            <input aria-label="Contact name" placeholder="Save as contact" value={saveName} maxLength={40} onChange={(e) => setSaveName(e.target.value)} />
+            <button type="submit" className="secondary" disabled={!saveName.trim()}>
+              Save
+            </button>
+          </form>
+        )}
+        <button onClick={props.onClose}>Done</button>
+      </div>
+    );
+
+  if (!picked)
+    return (
+      <form onSubmit={(e) => (e.preventDefault(), valid && !self && setPicked(true))}>
+        <label>
+          Recipient
+          <input
+            placeholder="Name or 0x address"
+            spellCheck={false}
+            autoComplete="off"
+            autoFocus
+            value={to}
+            onChange={(e) => setTo(e.target.value.trim())}
+          />
+        </label>
+        {valid && !self && (
+          <>
+            {lookalike && (
+              <p className="error">
+                This looks like {lookalike.name} but is a different address. Scammers plant look-alike addresses in your
+                history; check every character.
+              </p>
+            )}
+            <button type="submit" className="person wide">
+              <Avatar address={to} />
+              <span>
+                <strong>{contact?.name ?? 'New address'}</strong>
+                <span className="muted small">{short(to)}</span>
+              </span>
+            </button>
+          </>
+        )}
+        {to && !valid && matches.length === 0 && <p className="error">Not a valid address</p>}
+        {self && <p className="error">That is your own address</p>}
+        {!valid && matches.length > 0 && (
+          <ul className="people">
+            {matches.map((c) => (
+              <li key={c.address}>
+                <button type="button" className="person" onClick={() => (setTo(c.address), setPicked(true))}>
+                  <Avatar address={c.address} />
+                  <span>
+                    <strong>{c.name}</strong>
+                    <span className="muted small">{short(c.address)}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {!to && recent.length > 0 && (
+          <>
+            <p className="muted small">Recent</p>
+            <ul className="people">
+              {recent.map((a) => (
+                <li key={a}>
+                  <button type="button" className="person" onClick={() => (setTo(a), setPicked(true))}>
+                    <Avatar address={a} />
+                    <span>
+                      <strong>{short(a)}</strong>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </form>
+    );
+
   return (
-    <Card title="Send APE">
+    <div>
+      {who}
       {!review ? (
         <form onSubmit={(e) => (e.preventDefault(), ready && startReview())}>
-          <label>
-            Recipient
-            <input placeholder="0x…" spellCheck={false} autoComplete="off" value={to} onChange={(e) => setTo(e.target.value.trim())} />
-          </label>
-          <label>
+          <label className="amount">
             Amount
-            <input inputMode="decimal" placeholder="0.0" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
+            <input inputMode="decimal" placeholder="0" autoFocus value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
           </label>
+          <p className="muted small">{props.balance === null ? '' : `${fmt(props.balance)} APE available`}</p>
           {err && <p className="error">{err}</p>}
-          <button type="submit" disabled={!ready || props.disabled || quoting}>
-            {quoting ? 'Preparing' : 'Review'}
-          </button>
+          <div className="row">
+            <button type="button" className="secondary" onClick={() => (setPicked(false), setStatus(null))}>
+              Back
+            </button>
+            <button type="submit" disabled={!ready || quoting}>
+              {quoting ? 'Preparing' : 'Review'}
+            </button>
+          </div>
         </form>
       ) : (
         <div className="review">
           <dl>
             <dt>To</dt>
-            <dd>
-              <code>{to}</code>
-            </dd>
+            <dd>{contact?.name ?? short(to)}</dd>
             <dt>Amount</dt>
             <dd>{amount} APE</dd>
             <dt>Network fee</dt>
@@ -1136,19 +1503,7 @@ function SendCard(props: {
           </div>
         </div>
       )}
-      {status && (
-        <p className={status.kind === 'error' ? 'error' : 'success'}>
-          {status.text}
-          {status.tx && (
-            <>
-              {' · '}
-              <a href={`${EXPLORER}/tx/${status.tx}`} target="_blank" rel="noreferrer">
-                View on Apescan
-              </a>
-            </>
-          )}
-        </p>
-      )}
-    </Card>
+      {status && <p className="error">{status.text}</p>}
+    </div>
   );
 }

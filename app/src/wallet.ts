@@ -25,6 +25,7 @@ import {
   encodeFunctionData,
   formatEther,
   getAddress,
+  isAddress,
   hexToBytes,
   http,
   parseEventLogs,
@@ -1102,6 +1103,22 @@ const selfCall = (fn: KeyFn, args: readonly unknown[]): Call => ({
 });
 
 export const activity = async (): Promise<Activity[]> => (await kvGet<Activity[]>('activity')) ?? [];
+
+/** Address book. Not secret, so it stays readable while locked; it belongs to this browser only. */
+export type Contact = { name: string; address: Address };
+export const contacts = async (): Promise<Contact[]> => (await kvGet<Contact[]>('contacts')) ?? [];
+export async function saveContact(c: Contact, replacing?: Address) {
+  const name = c.name.trim().slice(0, 40);
+  if (!name) throw new WalletError('Give the contact a name.');
+  if (!isAddress(c.address, { strict: false })) throw new WalletError('That is not a valid address.');
+  const address = getAddress(c.address);
+  const list = (await contacts()).filter((x) => !same(x.address, replacing ?? address));
+  const clash = list.find((x) => same(x.address, address));
+  if (clash) throw new WalletError(`That address is already saved as ${clash.name}.`);
+  await kvSet('contacts', [...list, { name, address }].sort((x, y) => x.name.localeCompare(y.name)));
+}
+export const deleteContact = async (address: Address) =>
+  kvSet('contacts', (await contacts()).filter((x) => !same(x.address, address)));
 // Activity is read, changed and written under the signer lock, so two tabs
 // never lose each other's pending records.
 function record(a: Activity) {

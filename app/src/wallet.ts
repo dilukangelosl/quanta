@@ -353,7 +353,7 @@ function setupSeeds(master: Uint8Array, epoch: number, legacy = false) {
 }
 const save = (s: Stored) => kvSet(WALLET, s);
 
-export const hasWallet = async () => (await load()) !== undefined;
+export const hasWallet = async () => (await sweepHandoff(), (await load()) !== undefined);
 /** This wallet's address on another chain this browser holds it on, if any: the same phrase gives the same address everywhere. */
 export async function walletElsewhere(): Promise<{ address: Address; chain: Net } | null> {
   for (const c of CHAINS) {
@@ -615,15 +615,17 @@ async function liveHandoff(): Promise<Handoff | null> {
   return h;
 }
 
-/** Drop the sealed phrase once this wallet is on every supported chain. */
-async function pruneHandoff(address: Address) {
+/**
+ * Drop the sealed phrase once it has expired, once no wallet here has its
+ * address any more, or once its wallet is on every supported chain. Runs at
+ * load, unlock, link and setup, so the week is kept without visiting Welcome.
+ */
+async function sweepHandoff() {
   const h = await kvGet<Handoff>(HANDOFF);
-  if (!h || !same(h.address, address)) return;
-  for (const c of CHAINS) {
-    const w = c.id === NET.id ? await load() : await kvGet<Stored>(`wallet:${c.id}`);
-    if (!w || !same(w.address, address)) return;
-  }
-  await tx('kv', 'readwrite', (st) => st.delete(HANDOFF));
+  if (!h) return;
+  const held = await Promise.all(CHAINS.map((c) => kvGet<Stored>(`wallet:${c.id}`)));
+  const ours = held.filter((w) => w && same(w.address, h.address));
+  if (h.expires < Date.now() || ours.length === 0 || ours.length === CHAINS.length) await tx('kv', 'readwrite', (st) => st.delete(HANDOFF));
 }
 
 /** Can this wallet be added on this chain with the password alone? */
@@ -632,19 +634,76 @@ export async function canAddWithPassword(address: Address) {
   return !!h && same(h.address, address);
 }
 
-/** Add the wallet held on another chain to this one, from the sealed phrase. */
-export async function addWithPassword(password: string, expected: string | null) {
+/**
+ * Add the wallet held on another chain to this one, from the sealed phrase.
+ * Only where the account is not deployed yet: there a restore would remove
+ * the devices already on this chain, which is what linking is for.
+ */
+export async function addWithPassword(password: string, expected: string | null, shown: Address) {
+  const gen = locks;
   const h = await liveHandoff();
-  if (!h) throw new WalletError('Enter your recovery phrase to add this wallet here.');
+  if (!h || !same(h.address, shown)) throw new WalletError('Enter your recovery phrase to add this wallet here.');
+  if (await deployedAgreed(h.address)) {
+    throw new WalletError(`This wallet is already in use on ${NET.name}. Link this browser from a device set up there instead.`);
+  }
   const master = await open(h.vault, password, handoffAad(h.address));
+  if (locks !== gen) throw (master.fill(0), locked());
   // allowNew: the sealed phrase is the one this wallet was made from, so its
   // address needs no "never activated" confirmation; it must still match.
-  return setUpMaster(master, password, true, expected, true, h.address);
+  return setUpMaster(master, password, true, expected, true, h.address, gen);
 }
 
-async function setUpMaster(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew = false, mustBe?: Address): Promise<Session> {
+/**
+ * A new wallet's pending setup on another chain, built the way setUpFrom
+ * builds one here: that chain's own device key and recovery seeds, creating
+ * from the start of that chain's share of the shared recovery key. Never
+ * replaces a wallet that chain already holds.
+ */
+async function createOn(c: Net, master: Uint8Array, password: string, rec0: { leaves: Uint8Array; tree: KeyTree }, id: { address: Address; recovery: DeviceKey }, gen: number) {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  try {
+    const deviceId: KeyId = { chainId: c.id, factory: FACTORY, epoch: 0, height: HEIGHT };
+    const leaves = await keygen(secret, deviceId);
+    loadKeyTree(secret, deviceId, leaves, 4).skSeed.fill(0); // same spot check unlock does
+    const seed = (e: number) => bytesToHex(publicSeed(master, { chainId: c.id, factory: FACTORY, epoch: e, height: RECOVERY_HEIGHT }));
+    const leaf = c.part * RECOVERY_PART;
+    const stored: Stored = {
+      v: 4,
+      ...id,
+      slot: 0,
+      epoch: 0,
+      leaves: b64(leaves),
+      vault: await seal(secret, password, bindingOf(id, 'device')),
+      setup: {
+        vault: await seal(master, password, bindingOf(id, 'setup')),
+        epoch: 0,
+        leaves: b64(rec0.leaves),
+        leaf,
+        restore: false,
+        chainNext: 0,
+        pkSeed: bytesToHex(rec0.tree.pkSeed),
+        next: Array.from({ length: 32 }, (_, i) => seed(1 + i)),
+      },
+    };
+    // A lock while sealing wipes the phrase first: store nothing then.
+    if (locks !== gen || !master.some((b) => b !== 0)) return;
+    const key = `wallet:${c.id}`;
+    const floorKeyC = `${c.id}:${id.address.toLowerCase()}:${bytesToHex(rec0.tree.pkSeed).toLowerCase()}`;
+    await withSigner(async () => {
+      if ((await kvGet(key)) !== undefined) return;
+      const f = ((await tx('floor', 'readonly', (st) => st.get(floorKeyC))) as number | undefined) ?? 0;
+      if (leaf > f) await tx('floor', 'readwrite', (st) => st.put(leaf, floorKeyC));
+      await kvSet(`activity:${c.id}`, []);
+      await kvSet(key, stored);
+    });
+  } finally {
+    secret.fill(0);
+  }
+}
+
+async function setUpMaster(master: Uint8Array, password: string, restore: boolean, expected: string | null, allowNew = false, mustBe?: Address, since = locks): Promise<Session> {
   const held = new Set<KeyTree>();
-  const gen = locks;
+  const gen = since;
   try {
     return await setUpFrom(master, password, restore, expected, allowNew, held, gen, mustBe);
   } finally {
@@ -769,6 +828,15 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   });
   // Same account again: keep its records, which still guard against paying twice.
   if (!before || !same(before, address)) await kvSet(ACTIVITY, []);
+  // A brand new wallet can not be in use anywhere yet: set it up on every
+  // other chain now, while the phrase is here, so each one only needs
+  // funding and activation.
+  if (!restore && !legacy) {
+    for (const c of CHAINS) {
+      if (c.id === NET.id || locks !== gen) continue;
+      await createOn(c, master, password, rec0, { address, recovery }, gen);
+    }
+  }
   // Keep the phrase sealed for adding this wallet on the other chains, never
   // for a legacy wallet (it lives on ApeChain only), and never extend a
   // handoff that already exists for this address.
@@ -779,8 +847,8 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
       // A lock while sealing wipes the phrase first: store nothing then.
       if (locks === gen) await kvSet(HANDOFF, { address, vault, expires: Date.now() + HANDOFF_MS } satisfies Handoff);
     }
-    await pruneHandoff(address);
   }
+  await sweepHandoff();
   // Sealed and stored: the plain phrase and the recovery tree's secret go now.
   master.fill(0);
   rec.tree.skSeed.fill(0);
@@ -899,6 +967,7 @@ export async function saveLink(device: NewDevice, offer: LinkOffer, password: st
     await save(stored);
   });
   if (!before || !same(before, offer.address)) await kvSet(ACTIVITY, []);
+  await sweepHandoff();
   if (locks !== gen) throw (device.secret.fill(0), device.tree.skSeed.fill(0), savedButLocked());
   startHeartbeat();
   return { address: offer.address, slot: offer.slot, epoch: 0, tree: device.tree, secret: device.secret, recovery: offer.recovery, vaultId: stored.vault.ct, legacy: stored.legacy };
@@ -955,6 +1024,7 @@ export async function unlock(password: string): Promise<Session> {
   const gen = locks;
   const s = await load();
   if (!s) throw new WalletError('No wallet');
+  await sweepHandoff();
   if (s.v !== 4 || s.recovery.height !== RECOVERY_HEIGHT || !same(accountAddress(s.recovery.root, s.recovery.pkSeed, RECOVERY_HEIGHT), s.address)) {
     throw tampered();
   }

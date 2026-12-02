@@ -192,7 +192,7 @@ function Welcome({ go, onDone }: { go: (v: View) => void; onDone: (s: W.Session)
     setError('');
     try {
       const expected = await W.walletId();
-      onDone(await afterLock(() => W.addWithPassword(pw, expected)));
+      onDone(await afterLock(() => W.addWithPassword(pw, expected, elsewhere!.address)));
     } catch (err) {
       setError(message(err));
       setBusy(false);
@@ -340,7 +340,7 @@ function Create({ onDone, onBack }: { onDone: (s: W.Session) => void; onBack: ()
         <>
           <p className="muted">
             These 24 words recover your wallet if you lose every device. Write them on paper in order and keep them
-            offline. This device keeps them sealed with your password only until your wallet is on every network Quanta supports, for a week at most, so you can add it there with your password; after that the paper is the only copy.
+            offline. Your wallet is set up on every network Quanta supports at once. This device keeps the words sealed with your password until each network is activated; after that the paper is the only copy.
           </p>
           <ol className="words">
             {words.map((w, i) => (
@@ -1073,7 +1073,7 @@ function Home(props: {
             {session.setup.restore
               ? 'One transaction signed with your recovery phrase registers this device, replaces the recovery key and removes every other device.'
               : `Add ${SYM} to your address (tap Receive), then activate. One transaction deploys your account and registers this device. A new account costs ${W.NET.activateHint} in fees.`}{' '}
-            After that the phrase stays sealed with your password only until this wallet is on every network, for a week at most.
+            After that this network forgets your recovery phrase.
           </p>
           <label>
             Password

@@ -150,7 +150,9 @@ export function loadKeyTree(master: Uint8Array, id: KeyId, leafBytes: Uint8Array
   const { skSeed, pkSeed } = seeds(master, id);
   const { height } = id;
   const count = 1 << height;
-  if (leafBytes.length !== count * 32) throw new Error(`expected ${count * 32} bytes of leaves`);
+  // A tree that fails to load never leaves its secret seed behind.
+  const fail = (m: string) => (skSeed.fill(0), new Error(m));
+  if (leafBytes.length !== count * 32) throw fail(`expected ${count * 32} bytes of leaves`);
   const leaves: Uint8Array[] = [];
   for (let i = 0; i < count; i++) leaves.push(leafBytes.slice(i * 32, i * 32 + 32));
 
@@ -162,7 +164,7 @@ export function loadKeyTree(master: Uint8Array, id: KeyId, leafBytes: Uint8Array
     checks = [0, count - 1, ...Array.from(picks, (x) => x % count)];
   }
   for (const i of checks) {
-    if (!equal(leafPublic(skSeed, pkSeed, i), leaves[i])) throw new Error(`leaf ${i} does not match this master secret`);
+    if (!equal(leafPublic(skSeed, pkSeed, i), leaves[i])) throw fail(`leaf ${i} does not match this master secret`);
   }
   return buildTree(skSeed, pkSeed, height, leaves);
 }

@@ -1754,6 +1754,8 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
       if (locks !== gen) throw locked();
       session = { ...session, legacy: true, setup: { ...session.setup!, ...seeds } };
     }
+    // From what is stored now: another tab may have marked the wallet legacy since this one unlocked.
+    if (!legacyNow && s.legacy) session = { ...session, legacy: true, setup: { ...session.setup!, pkSeed: s.setup.pkSeed ?? session.setup!.pkSeed, next: s.setup.next ?? session.setup!.next } };
     const out = await finishSetupWith({ ...session, setup: { ...session.setup!, master, tree } }, send);
     if (locks !== gen) throw locked();
     return out;

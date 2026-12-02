@@ -16,6 +16,7 @@ Quanta is an ERC 4337 smart account that is controlled only by a hash based sign
 | ApeChain (33139) | QuantaPaymaster v5.13 | [`0x7216277Ad492EB5F105C6B203d191B764236cC74`](https://apescan.io/address/0x7216277Ad492EB5F105C6B203d191B764236cC74#code) |
 | ApeChain (33139) | QuantaRescue v5.9 | [`0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59`](https://apescan.io/address/0x994193B1E21D0BAAF06F93DDD78B4bcb39a16B59#code) |
 | ApeChain (33139) | EntryPoint v0.7 | `0x0000000071727De22E5E9d8BAf0edAc6f37da032` |
+| Robinhood Chain (4663) | QuantaFactory, QuantaPaymaster, QuantaRescue | Same addresses as above (CREATE2), [Blockscout](https://robinhoodchain.blockscout.com/address/0xfFf139c0686507b29070c40629B8b4811E839096) |
 
 Source is verified on Apescan and [Sourcify](https://repo.sourcify.dev/33139/0xfFf139c0686507b29070c40629B8b4811E839096). The factory is deployed through the canonical CREATE2 deployer, so it gets the same address on any chain with EntryPoint v0.7.
 

@@ -619,14 +619,20 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
   let address = accountAddress(recovery.root, recovery.pkSeed, RECOVERY_HEIGHT);
   let legacy = false;
   // A phrase from before multi chain: its account sits at the address of the
-  // ApeChain bound key. Restore that one when it is the one deployed.
-  if (restore && NET.id === CHAINS[0].id && !(await deployedAgreed(address))) {
+  // ApeChain bound key. Prefer that one whenever it is deployed (anyone can
+  // deploy the new address, so it must not win just by existing), and when
+  // neither is deployed, the one that holds funds.
+  if (restore && NET.id === CHAINS[0].id) {
     const old = await tree(master, 0, RECOVERY_HEIGHT, true);
     alive();
     live(old.tree);
     const oldRecovery = pub(old.tree);
     const oldAddress = accountAddress(oldRecovery.root, oldRecovery.pkSeed, RECOVERY_HEIGHT);
-    if (await deployedAgreed(oldAddress)) {
+    const funded = async (a: Address) => (await Promise.all([publicClient, crossCheck].map((c) => c.getBalance({ address: a })))).some((b) => b > 0n);
+    const useOld =
+      (await deployedAgreed(oldAddress)) ||
+      (!(await deployedAgreed(address)) && (await funded(oldAddress)) && !(await funded(address)));
+    if (useOld) {
       rec0.tree.skSeed.fill(0);
       (rec0 = old), (recovery = oldRecovery), (address = oldAddress), (legacy = true);
     } else old.tree.skSeed.fill(0);
@@ -1720,14 +1726,23 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
   if (locks !== gen) throw (master.fill(0), locked());
   let tree: KeyTree;
   try {
-    tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, s.legacy), unb64(s.setup.leaves), 4);
+    try {
+      tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, s.legacy), unb64(s.setup.leaves), 4);
+    } catch (e) {
+      // Moved by 0.5.32, which did not mark legacy wallets: its leaves only
+      // match the ApeChain bound key. The spot check decides, never a guess.
+      if (s.legacy || NET.id !== CHAINS[0].id) throw e;
+      tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, true), unb64(s.setup.leaves), 4);
+      await update(session, (x) => (x.legacy = true));
+      session = { ...session, legacy: true };
+    }
   } catch (e) {
     throw (master.fill(0), e);
   }
   const held = { master, tree };
   setupSecrets.add(held);
   try {
-    const out = await finishSetupWith({ ...session, setup: { ...session.setup, master, tree } }, send);
+    const out = await finishSetupWith({ ...session, setup: { ...session.setup!, master, tree } }, send);
     if (locks !== gen) throw locked();
     return out;
   } finally {

@@ -628,7 +628,12 @@ async function setUpFrom(master: Uint8Array, password: string, restore: boolean,
     live(old.tree);
     const oldRecovery = pub(old.tree);
     const oldAddress = accountAddress(oldRecovery.root, oldRecovery.pkSeed, RECOVERY_HEIGHT);
-    const funded = async (a: Address) => (await Promise.all([publicClient, crossCheck].map((c) => c.getBalance({ address: a })))).some((b) => b > 0n);
+    // Both providers must agree: one alone must not steer which account a restore targets.
+    const funded = async (a: Address) => {
+      const [x, y] = await Promise.all([publicClient, crossCheck].map((c) => c.getBalance({ address: a })));
+      if (x > 0n !== y > 0n) throw new WalletError('The two network providers disagree about this account. Try again later.');
+      return x > 0n;
+    };
     const useOld =
       (await deployedAgreed(oldAddress)) ||
       (!(await deployedAgreed(address)) && (await funded(oldAddress)) && !(await funded(address)));
@@ -1725,23 +1730,30 @@ export async function finishSetup(session: Session, password: string, eth?: EIP1
   const master = await open(s.setup.vault, password, bindingOf(s, 'setup'));
   if (locks !== gen) throw (master.fill(0), locked());
   let tree: KeyTree;
+  let legacyNow = false;
   try {
-    try {
-      tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, s.legacy), unb64(s.setup.leaves), 4);
-    } catch (e) {
-      // Moved by 0.5.32, which did not mark legacy wallets: its leaves only
-      // match the ApeChain bound key. The spot check decides, never a guess.
-      if (s.legacy || NET.id !== CHAINS[0].id) throw e;
-      tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, true), unb64(s.setup.leaves), 4);
-      await update(session, (x) => (x.legacy = true));
-      session = { ...session, legacy: true };
-    }
+    tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, s.legacy), unb64(s.setup.leaves), 4);
   } catch (e) {
-    throw (master.fill(0), e);
+    // Moved by 0.5.32, which did not mark legacy wallets: its leaves only
+    // match the ApeChain bound key. The spot check decides, never a guess.
+    if (s.legacy || NET.id !== CHAINS[0].id) throw (master.fill(0), e);
+    try {
+      tree = loadKeyTree(master, keyId(s.setup.epoch, RECOVERY_HEIGHT, true), unb64(s.setup.leaves), 4);
+    } catch {
+      throw (master.fill(0), e);
+    }
+    legacyNow = true;
   }
+  // Registered before anything below waits, so a lock wipes them.
   const held = { master, tree };
   setupSecrets.add(held);
   try {
+    if (legacyNow) {
+      const seeds = setupSeeds(master, s.setup.epoch, true);
+      await update(session, (x) => ((x.legacy = true), x.setup && ((x.setup.pkSeed = seeds.pkSeed), (x.setup.next = seeds.next))));
+      if (locks !== gen) throw locked();
+      session = { ...session, legacy: true, setup: { ...session.setup!, ...seeds } };
+    }
     const out = await finishSetupWith({ ...session, setup: { ...session.setup!, master, tree } }, send);
     if (locks !== gen) throw locked();
     return out;
